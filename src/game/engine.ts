@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { SoundEngine } from './audio';
 import { buildSupercar, type CarVisual } from './car';
 import { GameHud } from './hud';
@@ -34,13 +39,123 @@ interface Racer {
   rpmNorm: number;
 }
 
-interface Particle {
-  sprite: THREE.Sprite;
+interface SmokeParticle {
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  scale: number;
+  life: number;
+  maxLife: number;
+  tint: number; // 0 = white drift smoke, 1 = blue-gray water spray, 2 = warm dust
+}
+
+interface SparkParticle {
+  pos: THREE.Vector3;
   vel: THREE.Vector3;
   life: number;
   maxLife: number;
-  isSpark: boolean;
+  floorY: number;
 }
+
+const MAX_SMOKE = 110;
+const MAX_SPARKS = 84;
+const MAX_SKIDS = 240;
+const RAIN_COUNT = 220;
+const DUST_COUNT = 140;
+
+const CINEMATIC_GRADE_SHADER = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uBlurAmount: { value: 0.0 },
+    uChroma: { value: 0.0 },
+    uTunnelMix: { value: 0.0 },
+    uTime: { value: 0.0 },
+    uVignette: { value: 0.28 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float uBlurAmount;
+    uniform float uChroma;
+    uniform float uTunnelMix;
+    uniform float uTime;
+    uniform float uVignette;
+    varying vec2 vUv;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+
+    void main() {
+      vec2 center = vec2(0.5, 0.44);
+      vec2 dir = vUv - center;
+      float dist = length(dir);
+
+      vec3 col = vec3(0.0);
+      if (uBlurAmount > 0.0008) {
+        // 8-tap velocity-driven radial motion blur anchored ahead of the car
+        float total = 0.0;
+        for (int i = 0; i < 8; i++) {
+          float fi = float(i) / 7.0;
+          float w = 1.0 - fi * 0.52;
+          vec2 offset = dir * (uBlurAmount * fi * dist * 1.45);
+          col += texture2D(tDiffuse, clamp(vUv - offset, 0.001, 0.999)).rgb * w;
+          total += w;
+        }
+        col /= total;
+      } else {
+        col = texture2D(tDiffuse, vUv).rgb;
+      }
+
+      // Subtle nitro / high-speed edge chromatic aberration
+      if (uChroma > 0.0002) {
+        vec2 cOff = dir * (uChroma * dist);
+        float rCh = texture2D(tDiffuse, clamp(vUv + cOff, 0.001, 0.999)).r;
+        float bCh = texture2D(tDiffuse, clamp(vUv - cOff, 0.001, 0.999)).b;
+        col.r = mix(col.r, rCh, 0.55);
+        col.b = mix(col.b, bCh, 0.55);
+      }
+
+      // Cinematic color grading (linear HDR pre-ACES):
+      // Outdoor: crisp cool teal-slate shadows + warm golden sunlit highlights
+      // Tunnel: moody steel-blue shadows + punchy cyan/orange neon split
+      float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      float shMask = 1.0 - smoothstep(0.0, 0.36, lum);
+      float hiMask = smoothstep(0.28, 1.15, lum);
+
+      vec3 outShadow = vec3(0.92, 0.99, 1.08);
+      vec3 outHighlight = vec3(1.09, 1.01, 0.91);
+      vec3 tunShadow = vec3(0.82, 0.98, 1.14);
+      vec3 tunHighlight = vec3(1.02, 1.04, 1.08);
+
+      vec3 shGain = mix(outShadow, tunShadow, uTunnelMix);
+      vec3 hiGain = mix(outHighlight, tunHighlight, uTunnelMix);
+      col *= mix(vec3(1.0), shGain, shMask * 0.65);
+      col *= mix(vec3(1.0), hiGain, hiMask * 0.55);
+
+      // Gentle filmic saturation boost for rich movie palette
+      col = mix(vec3(lum), col, mix(1.10, 1.16, uTunnelMix));
+
+      // Guard against NaN / negative / overflowing HalfFloat HDR highlights
+      col = max(vec3(0.0), min(col, vec3(4.5)));
+
+      // Soft cinematic lens vignette
+      float vig = smoothstep(1.05, 0.32, dist * (1.18 + uVignette * 0.35));
+      col *= mix(1.0 - uVignette, 1.0, vig);
+
+      // Subtle anti-banding micro film grain
+      float grain = (hash(vUv * 640.0 + fract(uTime * 13.7)) - 0.5) * 0.012;
+      col = max(vec3(0.0), col + grain);
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+};
 
 const BEST_TIME_KEY = 'skyline_rush_best_time_v1';
 const GEAR_MAX_KMH = [0, 56, 102, 148, 194, 240, 282, 345];
@@ -49,6 +164,9 @@ export class GameEngine {
   private fxCanvas: HTMLCanvasElement;
   private fxCtx: CanvasRenderingContext2D;
   private renderer: THREE.WebGLRenderer;
+  private composer: EffectComposer;
+  private bloomPass: UnrealBloomPass;
+  private gradePass: ShaderPass;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private track: Track;
@@ -62,10 +180,32 @@ export class GameEngine {
   private tunnelGlowLight: THREE.PointLight;
   private tunnelWarmLight: THREE.PointLight;
   private fog: THREE.FogExp2;
+  private tunnelMix = 0;
 
   private racers: Racer[] = [];
   private player!: Racer;
-  private particles: Particle[] = [];
+
+  // GPU-Instanced particles & persistent road skid decals
+  private smokePool: SmokeParticle[] = [];
+  private sparkPool: SparkParticle[] = [];
+  private smokeInst!: THREE.InstancedMesh;
+  private sparkInst!: THREE.InstancedMesh;
+  private skidInst!: THREE.InstancedMesh;
+  private skidCursor = 0;
+  private skidCooldown = 0;
+  private sprayCooldown = 0;
+
+  // Rain streaks & drifting golden airborne dust motes
+  private rainInst!: THREE.InstancedMesh;
+  private rainOffsets: Float32Array = new Float32Array(RAIN_COUNT * 3);
+  private dustPoints!: THREE.Points;
+  private dustOffsets: Float32Array = new Float32Array(DUST_COUNT * 3);
+
+  private pDummy = new THREE.Object3D();
+  private pColor = new THREE.Color();
+  private pDir = new THREE.Vector3();
+  private pUp = new THREE.Vector3(0, 1, 0);
+  private pZeroScale = new THREE.Matrix4().makeScale(0, 0, 0);
 
   private mode: GameMode = 'menu';
   private camMode: CameraMode = 'chase';
@@ -119,10 +259,12 @@ export class GameEngine {
     this.renderer.setPixelRatio(this.currentPixelRatio);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.24;
+    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     this.scene = new THREE.Scene();
-    this.fog = new THREE.FogExp2(0xd6c6b2, 0.00095);
+    this.fog = new THREE.FogExp2(0xcab59c, 0.00072);
     this.scene.fog = this.fog;
 
     this.camera = new THREE.PerspectiveCamera(60, 1, 0.4, 2400);
@@ -131,24 +273,50 @@ export class GameEngine {
     this.textures = buildGameTextures(this.renderer);
     this.scene.background = this.textures.skyMap;
     this.scene.environment = this.textures.envMap;
+    this.scene.environmentIntensity = 0.92;
 
-    // Golden-hour lighting rig
-    this.hemiLight = new THREE.HemisphereLight(0xd2e2f2, 0x2e3540, 1.15);
+    // Golden-hour HDRI-balanced lighting rig with crisp side-angled dynamic sun shadow map
+    this.hemiLight = new THREE.HemisphereLight(0xb8d0ea, 0x222933, 0.78);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffd494, 2.55);
-    this.sunLight.position.copy(this.track.sunDir).multiplyScalar(300);
+    this.sunLight = new THREE.DirectionalLight(0xffcb85, 1.95);
+    this.sunLight.position.set(-45, 78, -95);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.camera.near = 10;
+    this.sunLight.shadow.camera.far = 260;
+    const shHalf = 42;
+    this.sunLight.shadow.camera.left = -shHalf;
+    this.sunLight.shadow.camera.right = shHalf;
+    this.sunLight.shadow.camera.top = shHalf;
+    this.sunLight.shadow.camera.bottom = -shHalf;
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.04;
     this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
 
-    // Subtle fill rim light behind player so the orange-red metallic clearcoat pops
-    const rimLight = new THREE.DirectionalLight(0x8bb8e8, 0.68);
+    // Subtle cool sky rim light behind player so clearcoat curves pop against shadows
+    const rimLight = new THREE.DirectionalLight(0x7fb4eb, 0.58);
     rimLight.position.set(-120, 90, 260);
     this.scene.add(rimLight);
 
     // Dynamic tunnel accent lights carried near the player car
-    this.tunnelGlowLight = new THREE.PointLight(0x28f0ff, 0, 42, 1.5);
-    this.tunnelWarmLight = new THREE.PointLight(0xff8a30, 0, 38, 1.5);
+    this.tunnelGlowLight = new THREE.PointLight(0x28f0ff, 0, 48, 1.4);
+    this.tunnelWarmLight = new THREE.PointLight(0xff8a30, 0, 44, 1.4);
     this.scene.add(this.tunnelGlowLight, this.tunnelWarmLight);
+
+    // Cinematic HDR Post-Processing Pipeline (selective tight bloom + radial motion blur + filmic color grade + ACES OutputPass)
+    const rt = new THREE.WebGLRenderTarget(1, 1, {
+      type: THREE.HalfFloatType,
+      samples: 0,
+    });
+    this.composer = new EffectComposer(this.renderer, rt);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.16, 0.24, 1.42);
+    this.composer.addPass(this.bloomPass);
+    this.gradePass = new ShaderPass(CINEMATIC_GRADE_SHADER);
+    this.composer.addPass(this.gradePass);
+    this.composer.addPass(new OutputPass());
 
     this.world = buildWorld(this.scene, this.track, this.textures);
     this.audio = new SoundEngine();
@@ -276,42 +444,176 @@ export class GameEngine {
   }
 
   private initParticles(): void {
-    for (let i = 0; i < 36; i++) {
-      const isSpark = i >= 18;
-      const mat = new THREE.SpriteMaterial({
-        map: isSpark ? this.textures.sunFlareMap : this.textures.smokeMap,
-        color: isSpark ? 0xffbb44 : 0xe8edf4,
-        transparent: true,
-        opacity: 0,
-        blending: isSpark ? THREE.AdditiveBlending : THREE.NormalBlending,
-        depthWrite: false,
+    // 1. GPU-instanced volumetric smoke / water spray / dust puffs
+    const smokeGeo = new THREE.PlaneGeometry(1, 1);
+    const smokeMat = new THREE.MeshBasicMaterial({
+      map: this.textures.smokeMap,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+      vertexColors: false,
+    });
+    this.smokeInst = new THREE.InstancedMesh(smokeGeo, smokeMat, MAX_SMOKE);
+    this.smokeInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.smokeInst.frustumCulled = false;
+    for (let i = 0; i < MAX_SMOKE; i++) {
+      this.smokeInst.setMatrixAt(i, this.pZeroScale);
+      this.smokeInst.setColorAt(i, new THREE.Color(0xe6ecf4));
+      this.smokePool.push({
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        scale: 1,
+        life: 0,
+        maxLife: 1,
+        tint: 0,
       });
-      const sprite = new THREE.Sprite(mat);
-      sprite.visible = false;
-      this.scene.add(sprite);
-      this.particles.push({
-        sprite,
+    }
+    this.scene.add(this.smokeInst);
+
+    // 2. GPU-instanced stretched glowing HDR spark streaks (bloom brightly!)
+    const sparkGeo = new THREE.BoxGeometry(0.055, 0.72, 0.055);
+    const sparkMat = new THREE.MeshBasicMaterial({
+      color: 0xffc668,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.sparkInst = new THREE.InstancedMesh(sparkGeo, sparkMat, MAX_SPARKS);
+    this.sparkInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.sparkInst.frustumCulled = false;
+    for (let i = 0; i < MAX_SPARKS; i++) {
+      this.sparkInst.setMatrixAt(i, this.pZeroScale);
+      this.sparkPool.push({
+        pos: new THREE.Vector3(),
         vel: new THREE.Vector3(),
         life: 0,
         maxLife: 1,
-        isSpark,
+        floorY: 0,
       });
     }
+    this.scene.add(this.sparkInst);
+
+    // 3. Persistent ring-buffer road tire skid-mark decals
+    const skidGeo = new THREE.PlaneGeometry(0.36, 1.55);
+    skidGeo.rotateX(-Math.PI / 2);
+    const skidMat = new THREE.MeshBasicMaterial({
+      color: 0x07080a,
+      transparent: true,
+      opacity: 0.56,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    this.skidInst = new THREE.InstancedMesh(skidGeo, skidMat, MAX_SKIDS);
+    this.skidInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.skidInst.frustumCulled = false;
+    for (let i = 0; i < MAX_SKIDS; i++) {
+      this.skidInst.setMatrixAt(i, this.pZeroScale);
+    }
+    this.scene.add(this.skidInst);
+
+    // 4. Golden-lit diagonal falling rain streaks (GPU instanced, auto-hidden inside tunnel)
+    const rainGeo = new THREE.BoxGeometry(0.022, 1.85, 0.022);
+    const rainMat = new THREE.MeshBasicMaterial({
+      color: 0xdcecff,
+      transparent: true,
+      opacity: 0.24,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.rainInst = new THREE.InstancedMesh(rainGeo, rainMat, RAIN_COUNT);
+    this.rainInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.rainInst.frustumCulled = false;
+    for (let i = 0; i < RAIN_COUNT; i++) {
+      this.rainOffsets[i * 3] = (Math.random() - 0.5) * 44;
+      this.rainOffsets[i * 3 + 1] = Math.random() * 24;
+      this.rainOffsets[i * 3 + 2] = (Math.random() - 0.5) * 58;
+      this.rainInst.setMatrixAt(i, this.pZeroScale);
+    }
+    this.scene.add(this.rainInst);
+
+    // 5. Drifting golden airborne dust motes (volumetric sunlit atmosphere)
+    const dustPos = new Float32Array(DUST_COUNT * 3);
+    for (let i = 0; i < DUST_COUNT; i++) {
+      this.dustOffsets[i * 3] = (Math.random() - 0.5) * 48;
+      this.dustOffsets[i * 3 + 1] = 0.6 + Math.random() * 14;
+      this.dustOffsets[i * 3 + 2] = (Math.random() - 0.5) * 65;
+      dustPos[i * 3] = this.dustOffsets[i * 3];
+      dustPos[i * 3 + 1] = this.dustOffsets[i * 3 + 1];
+      dustPos[i * 3 + 2] = this.dustOffsets[i * 3 + 2];
+    }
+    const dustGeo = new THREE.BufferGeometry();
+    dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+    const dustMat = new THREE.PointsMaterial({
+      color: 0xffd99e,
+      map: this.textures.smokeMap,
+      size: 0.48,
+      transparent: true,
+      opacity: 0.32,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.dustPoints = new THREE.Points(dustGeo, dustMat);
+    this.dustPoints.frustumCulled = false;
+    this.scene.add(this.dustPoints);
   }
 
-  private spawnParticle(pos: THREE.Vector3, vel: THREE.Vector3, isSpark: boolean, scale: number, life: number): void {
-    for (const p of this.particles) {
-      if (p.life <= 0 && p.isSpark === isSpark) {
-        p.sprite.position.copy(pos);
-        p.sprite.scale.set(scale, scale, 1);
-        p.sprite.visible = true;
-        p.sprite.material.opacity = isSpark ? 0.95 : 0.55;
+  private spawnParticle(
+    pos: THREE.Vector3,
+    vel: THREE.Vector3,
+    isSpark: boolean,
+    scale: number,
+    life: number,
+    tint = 0
+  ): void {
+    if (isSpark) {
+      for (let i = 0; i < MAX_SPARKS; i++) {
+        const p = this.sparkPool[i];
+        if (p.life <= 0) {
+          p.pos.copy(pos);
+          p.vel.copy(vel);
+          p.life = life;
+          p.maxLife = life;
+          p.floorY = this.tmpPos.y + 0.08;
+          return;
+        }
+      }
+      return;
+    }
+    for (let i = 0; i < MAX_SMOKE; i++) {
+      const p = this.smokePool[i];
+      if (p.life <= 0) {
+        p.pos.copy(pos);
         p.vel.copy(vel);
+        p.scale = scale;
         p.life = life;
         p.maxLife = life;
+        p.tint = tint;
+        if (tint === 1) this.pColor.setHex(0xb8c8d8);
+        else if (tint === 2) this.pColor.setHex(0xccb89c);
+        else this.pColor.setHex(0xe8eef5);
+        this.smokeInst.setColorAt(i, this.pColor);
+        if (this.smokeInst.instanceColor) this.smokeInst.instanceColor.needsUpdate = true;
         return;
       }
     }
+  }
+
+  private spawnSkidDecal(s: number, lateralX: number, yawOffset: number): void {
+    const f = this.track.getFrameAt(s);
+    this.pDummy.position
+      .copy(f.pos)
+      .addScaledVector(f.right, lateralX)
+      .addScaledVector(f.up, 0.026);
+    this.tmpBasis.makeBasis(f.right, f.up, f.tangent.clone().negate());
+    this.pDummy.quaternion.setFromRotationMatrix(this.tmpBasis);
+    this.pDummy.rotateY(yawOffset);
+    this.pDummy.scale.set(1, 1, 1);
+    this.pDummy.updateMatrix();
+    this.skidInst.setMatrixAt(this.skidCursor, this.pDummy.matrix);
+    this.skidInst.instanceMatrix.needsUpdate = true;
+    this.skidCursor = (this.skidCursor + 1) % MAX_SKIDS;
   }
 
   private resetGridPositions(): void {
@@ -345,6 +647,15 @@ export class GameEngine {
       this.placeRacerMesh(r);
     }
 
+    // Clear old tire skid decals & active sparks/smoke on restart
+    if (this.skidInst) {
+      for (let i = 0; i < MAX_SKIDS; i++) this.skidInst.setMatrixAt(i, this.pZeroScale);
+      this.skidInst.instanceMatrix.needsUpdate = true;
+      this.skidCursor = 0;
+    }
+    for (const p of this.smokePool) p.life = 0;
+    for (const sp of this.sparkPool) sp.life = 0;
+
     this.raceTime = 0;
     this.passedCheckpoints = 0;
     this.lastPlayerRank = 3;
@@ -370,6 +681,10 @@ export class GameEngine {
     const w = window.innerWidth;
     const h = window.innerHeight;
     this.renderer.setSize(w, h, false);
+    this.composer.setSize(w, h);
+    this.composer.setPixelRatio(this.currentPixelRatio);
+    this.bloomPass.resolution.set(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
+
     this.camera.aspect = w / Math.max(1, h);
     // Slightly widen base FOV in narrow portrait so side scenery + road lanes breathe nicely!
     this.camera.fov = w < h ? 62 : 55;
@@ -535,7 +850,7 @@ export class GameEngine {
     // Drift tire smoke puffs
     if (r.drifting && r.speedMs > 28) {
       for (const side of [-0.95, 0.95]) {
-        if (Math.random() < 0.65) {
+        if (Math.random() < 0.72) {
           const pPos = frame.pos
             .clone()
             .addScaledVector(frame.right, r.x + side)
@@ -543,13 +858,43 @@ export class GameEngine {
             .addScaledVector(frame.up, 0.28);
           this.spawnParticle(
             pPos,
-            frame.tangent.clone().multiplyScalar(-r.speedMs * 0.12).add(new THREE.Vector3((Math.random() - 0.5) * 1.4, 0.9, (Math.random() - 0.5) * 1.4)),
+            frame.tangent.clone().multiplyScalar(-r.speedMs * 0.12).add(new THREE.Vector3((Math.random() - 0.5) * 1.4, 0.95, (Math.random() - 0.5) * 1.4)),
             false,
-            1.1 + Math.random() * 0.9,
-            0.38 + Math.random() * 0.22
+            1.15 + Math.random() * 0.95,
+            0.42 + Math.random() * 0.22,
+            0
           );
         }
       }
+    }
+
+    // Persistent road skid mark decals during drift or hard braking
+    this.skidCooldown = Math.max(0, this.skidCooldown - dt);
+    if ((r.drifting || (r.braking && r.speedMs > 26)) && this.skidCooldown <= 0) {
+      this.spawnSkidDecal(r.s - 1.25, r.x - 0.94, r.yawOffset);
+      this.spawnSkidDecal(r.s - 1.25, r.x + 0.94, r.yawOffset);
+      this.skidCooldown = 0.032;
+    }
+
+    // High-speed wet-road tire water spray behind rear wheels
+    this.sprayCooldown = Math.max(0, this.sprayCooldown - dt);
+    if (r.speedMs > 38 && this.sprayCooldown <= 0) {
+      for (const side of [-0.96, 0.96]) {
+        const spPos = frame.pos
+          .clone()
+          .addScaledVector(frame.right, r.x + side)
+          .addScaledVector(frame.tangent, -1.85)
+          .addScaledVector(frame.up, 0.24);
+        this.spawnParticle(
+          spPos,
+          frame.tangent.clone().multiplyScalar(-r.speedMs * 0.08).add(new THREE.Vector3((Math.random() - 0.5) * 0.9, 0.75 + Math.random() * 0.6, (Math.random() - 0.5) * 0.9)),
+          false,
+          0.95 + Math.random() * 0.65,
+          0.26 + Math.random() * 0.14,
+          1
+        );
+      }
+      this.sprayCooldown = 0.055;
     }
 
     // Gear shift check + audio pop
@@ -622,6 +967,16 @@ export class GameEngine {
           if (a.isPlayer || b.isPlayer) {
             this.player.speedMs = Math.max(22, this.player.speedMs - 2.6);
             this.camShake = Math.max(this.camShake, 0.36);
+            const midPos = a.visual.root.position.clone().lerp(b.visual.root.position, 0.5).add(new THREE.Vector3(0, 0.55, 0));
+            for (let k = 0; k < 6; k++) {
+              this.spawnParticle(
+                midPos,
+                new THREE.Vector3((Math.random() - 0.5) * 9, 2.5 + Math.random() * 4.5, (Math.random() - 0.5) * 9),
+                true,
+                0.5,
+                0.28 + Math.random() * 0.16
+              );
+            }
             if (this.lastAlertCooldown <= 0) {
               this.hud.showAlert('COLLISION', 'orange', 1.25);
               this.audio.playCollision(0.9);
@@ -652,22 +1007,110 @@ export class GameEngine {
   }
 
   private updateParticles(dt: number): void {
-    for (const p of this.particles) {
+    const camQ = this.camera.quaternion;
+
+    // 1. Billboarding GPU-instanced smoke / spray / dust puffs
+    let smokeDirty = false;
+    for (let i = 0; i < MAX_SMOKE; i++) {
+      const p = this.smokePool[i];
       if (p.life <= 0) continue;
+      smokeDirty = true;
       p.life -= dt;
       if (p.life <= 0) {
-        p.sprite.visible = false;
+        this.smokeInst.setMatrixAt(i, this.pZeroScale);
         continue;
       }
-      p.sprite.position.addScaledVector(p.vel, dt);
-      if (p.isSpark) {
-        p.vel.y -= 12 * dt;
-      } else {
-        p.sprite.scale.multiplyScalar(1 + dt * 1.9);
-      }
-      const alpha = p.life / p.maxLife;
-      p.sprite.material.opacity = alpha * (p.isSpark ? 0.95 : 0.45);
+      p.pos.addScaledVector(p.vel, dt);
+      p.scale *= 1 + dt * 1.9;
+      const fade = p.life / p.maxLife;
+      this.pDummy.position.copy(p.pos);
+      this.pDummy.quaternion.copy(camQ);
+      const s = p.scale * (0.45 + 0.55 * fade);
+      this.pDummy.scale.set(s, s, 1);
+      this.pDummy.updateMatrix();
+      this.smokeInst.setMatrixAt(i, this.pDummy.matrix);
     }
+    if (smokeDirty) this.smokeInst.instanceMatrix.needsUpdate = true;
+
+    // 2. Oriented glowing HDR spark streaks with gravity + road bounce
+    let sparkDirty = false;
+    for (let i = 0; i < MAX_SPARKS; i++) {
+      const p = this.sparkPool[i];
+      if (p.life <= 0) continue;
+      sparkDirty = true;
+      p.life -= dt;
+      if (p.life <= 0) {
+        this.sparkInst.setMatrixAt(i, this.pZeroScale);
+        continue;
+      }
+      p.vel.y -= 16 * dt;
+      p.pos.addScaledVector(p.vel, dt);
+      if (p.pos.y < p.floorY && p.vel.y < 0) {
+        p.pos.y = p.floorY;
+        p.vel.y *= -0.45;
+      }
+      this.pDir.copy(p.vel).normalize();
+      this.pDummy.position.copy(p.pos);
+      this.pDummy.quaternion.setFromUnitVectors(this.pUp, this.pDir);
+      const fade = p.life / p.maxLife;
+      this.pDummy.scale.set(fade, 0.55 + fade * 1.45, fade);
+      this.pDummy.updateMatrix();
+      this.sparkInst.setMatrixAt(i, this.pDummy.matrix);
+    }
+    if (sparkDirty) this.sparkInst.instanceMatrix.needsUpdate = true;
+
+    // 3. Golden-lit rain streaks orbiting around camera (faded out inside the tunnel!)
+    const rainVis = (1 - this.tunnelMix) * (this.reducedMotion ? 0 : 1);
+    if (rainVis > 0.04) {
+      this.rainInst.visible = true;
+      (this.rainInst.material as THREE.MeshBasicMaterial).opacity = 0.22 * rainVis;
+      const basePos = this.camera.position;
+      const speedShift = this.player.speedMs * 0.28 + 18;
+      this.pDir.set(-0.14, -1.0, 0.22).normalize();
+      const rainQuat = this.pDummy.quaternion.setFromUnitVectors(this.pUp, this.pDir).clone();
+
+      for (let i = 0; i < RAIN_COUNT; i++) {
+        const bi = i * 3;
+        this.rainOffsets[bi + 1] -= dt * speedShift * (0.85 + (i % 5) * 0.08);
+        this.rainOffsets[bi + 2] += dt * this.player.speedMs * 0.14;
+        if (this.rainOffsets[bi + 1] < -4) this.rainOffsets[bi + 1] += 26;
+        if (this.rainOffsets[bi + 2] > 28) this.rainOffsets[bi + 2] -= 56;
+        this.pDummy.position.set(
+          basePos.x + this.rainOffsets[bi],
+          basePos.y + this.rainOffsets[bi + 1],
+          basePos.z - 22 + this.rainOffsets[bi + 2]
+        );
+        this.pDummy.quaternion.copy(rainQuat);
+        this.pDummy.scale.set(1, 0.8 + (this.player.speedMs / 95) * 0.9, 1);
+        this.pDummy.updateMatrix();
+        this.rainInst.setMatrixAt(i, this.pDummy.matrix);
+      }
+      this.rainInst.instanceMatrix.needsUpdate = true;
+    } else {
+      this.rainInst.visible = false;
+    }
+
+    // 4. Drifting sunlit golden airborne dust motes around the camera
+    const posAttr = this.dustPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const basePos = this.camera.position;
+    for (let i = 0; i < DUST_COUNT; i++) {
+      const bi = i * 3;
+      const driftX = Math.sin(this.globalTime * 0.45 + i * 0.9) * 1.4;
+      const driftY = Math.cos(this.globalTime * 0.35 + i * 1.3) * 0.8;
+      posAttr.setXYZ(
+        i,
+        basePos.x + this.dustOffsets[bi] + driftX,
+        basePos.y - 3.5 + this.dustOffsets[bi + 1] + driftY,
+        basePos.z - 28 + this.dustOffsets[bi + 2]
+      );
+    }
+    posAttr.needsUpdate = true;
+    (this.dustPoints.material as THREE.PointsMaterial).opacity = 0.28 * (1 - this.tunnelMix * 0.65);
+
+    // 5. Keep crisp side-angled directional sun shadow map frustum locked around the player car!
+    const cp = this.player.visual.root.position;
+    this.sunLight.target.position.copy(cp);
+    this.sunLight.position.set(cp.x - 42, cp.y + 68, cp.z - 86);
   }
 
   private updateCamera(dt: number): void {
@@ -753,18 +1196,24 @@ export class GameEngine {
 
   private updateTunnelAtmosphere(dt: number): void {
     const inTunnel = this.player.s >= TUNNEL_START_S - 18 && this.player.s <= TUNNEL_END_S + 18;
-    const targetFogDensity = inTunnel ? 0.0028 : 0.00095;
+    const targetMix = inTunnel ? 1.0 : 0.0;
+    this.tunnelMix = THREE.MathUtils.lerp(this.tunnelMix, targetMix, Math.min(1, dt * 4.5));
+
+    const targetFogDensity = inTunnel ? 0.0028 : 0.00072;
     this.fog.density = THREE.MathUtils.lerp(this.fog.density, targetFogDensity, Math.min(1, dt * 4));
-    const targetFogColor = inTunnel ? new THREE.Color(0x1f2d3e) : new THREE.Color(0xd6c6b2);
+    const targetFogColor = inTunnel ? new THREE.Color(0x0d1724) : new THREE.Color(0xcab59c);
     this.fog.color.lerp(targetFogColor, Math.min(1, dt * 4));
 
-    this.hemiLight.intensity = THREE.MathUtils.lerp(this.hemiLight.intensity, inTunnel ? 0.88 : 1.15, dt * 4);
-    this.sunLight.intensity = THREE.MathUtils.lerp(this.sunLight.intensity, inTunnel ? 0.35 : 2.55, dt * 4);
+    this.hemiLight.intensity = THREE.MathUtils.lerp(this.hemiLight.intensity, inTunnel ? 0.42 : 0.78, dt * 4);
+    this.sunLight.intensity = THREE.MathUtils.lerp(this.sunLight.intensity, inTunnel ? 0.18 : 1.95, dt * 4);
+    this.scene.environmentIntensity = 0.82 * (1 - this.tunnelMix) + 0.24 * this.tunnelMix;
+    this.world.setTunnelMix(this.tunnelMix);
+    this.world.sunFlare.material.opacity = 0.42 * (1 - this.tunnelMix * 0.92);
 
     // Move cyan & orange dynamic neon lights along with car inside tunnel so glossy clearcoat gleams!
-    const targetNeon = inTunnel ? 36 : 0;
+    const targetNeon = inTunnel ? 44 : 0;
     this.tunnelGlowLight.intensity = THREE.MathUtils.lerp(this.tunnelGlowLight.intensity, targetNeon, dt * 6);
-    this.tunnelWarmLight.intensity = THREE.MathUtils.lerp(this.tunnelWarmLight.intensity, targetNeon * 0.9, dt * 6);
+    this.tunnelWarmLight.intensity = THREE.MathUtils.lerp(this.tunnelWarmLight.intensity, targetNeon * 0.85, dt * 6);
     this.tunnelGlowLight.position.copy(this.player.visual.root.position).add(new THREE.Vector3(-4, 5.5, 2));
     this.tunnelWarmLight.position.copy(this.player.visual.root.position).add(new THREE.Vector3(4, 3.2, -3));
   }
@@ -842,7 +1291,10 @@ export class GameEngine {
     if (Math.abs(nextPr - this.currentPixelRatio) >= 0.05) {
       this.currentPixelRatio = nextPr;
       this.renderer.setPixelRatio(this.currentPixelRatio);
+      this.composer.setPixelRatio(this.currentPixelRatio);
     }
+    // Keep 60 FPS on very weak devices by toggling planar water reflector only if severely throttled
+    this.world.setReflectorVisible(fps > 26);
   }
 
   private loop = (nowMs: number): void => {
@@ -962,7 +1414,21 @@ export class GameEngine {
     this.updateCamera(dt);
     this.updateTunnelAtmosphere(dt);
     this.world.update(this.globalTime, dt, this.camera.position);
-    this.renderer.render(this.scene, this.camera);
+
+    // Update cinematic post-FX uniforms (motion blur + chroma + tunnel color grade + grain)
+    const speedKmh = this.player.speedMs * 3.6;
+    const speedBlur = this.mode === 'racing' && !this.reducedMotion
+      ? THREE.MathUtils.clamp((speedKmh - 145) / 195, 0, 1) * 0.036 + (this.player.nitroActive ? 0.024 : 0)
+      : 0;
+    const chroma = this.mode === 'racing' && !this.reducedMotion
+      ? THREE.MathUtils.clamp((speedKmh - 190) / 150, 0, 1) * 0.008 + (this.player.nitroActive ? 0.011 : 0)
+      : 0;
+    this.gradePass.uniforms.uBlurAmount.value = speedBlur;
+    this.gradePass.uniforms.uChroma.value = chroma;
+    this.gradePass.uniforms.uTunnelMix.value = this.tunnelMix;
+    this.gradePass.uniforms.uTime.value = this.globalTime;
+
+    this.composer.render();
     this.drawSpeedFx(dt);
     if (this.mode === 'racing') {
       this.adaptResolution(rawDt);
@@ -971,6 +1437,7 @@ export class GameEngine {
 
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
+    this.composer.dispose();
     this.renderer.dispose();
   }
 }
