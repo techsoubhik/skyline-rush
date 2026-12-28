@@ -123,7 +123,8 @@ export class SoundEngine {
     speedNorm: number,
     drifting: boolean,
     nitro: boolean,
-    scraping: boolean
+    scraping: boolean,
+    driftIntensity = 1.0
   ): void {
     if (!this.initialized || !this.ctx || !this.engineGain || !this.engOsc1 || !this.engOsc2 || !this.engFilter) {
       return;
@@ -143,9 +144,10 @@ export class SoundEngine {
     this.engFilter.frequency.setTargetAtTime(280 + rpmNorm * 1450 + (nitro ? 600 : 0), now, 0.05);
     this.engineGain.gain.setTargetAtTime(0.11 + speedNorm * 0.09 + (nitro ? 0.04 : 0), now, 0.06);
 
-    const targetDrift = drifting && speedNorm > 0.2 ? 0.14 : 0;
-    this.driftGain?.gain.setTargetAtTime(targetDrift, now, 0.05);
-    this.driftFilter?.frequency.setTargetAtTime(1250 + speedNorm * 600, now, 0.06);
+    const dAmt = Math.max(0, Math.min(1, driftIntensity));
+    const targetDrift = drifting && speedNorm > 0.2 ? 0.05 + dAmt * 0.14 : 0;
+    this.driftGain?.gain.setTargetAtTime(targetDrift, now, 0.04);
+    this.driftFilter?.frequency.setTargetAtTime(1180 + speedNorm * 520 + dAmt * 460, now, 0.05);
 
     this.nitroGain?.gain.setTargetAtTime(nitro ? 0.28 : 0, now, 0.05);
     this.nitroFilter?.frequency.setTargetAtTime(340 + speedNorm * 580, now, 0.08);

@@ -165,7 +165,7 @@ export interface GameTextures {
 }
 
 export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
-  const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  const maxAniso = Math.min(16, renderer.capabilities.getMaxAnisotropy());
   const rng = makeRng(202607);
 
   // ---------- 1. PHOTOGRAMMETRIC WET ASPHALT (1024x1024 albedo + Sobel normal + puddle roughness) ----------

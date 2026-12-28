@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
 import {
   BAY_END_S,
-  BAY_START_S,
   BRIDGE_END_S,
   BRIDGE_START_S,
   HALF_ROAD,
@@ -1062,7 +1061,7 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
   const pierMats: THREE.Matrix4[] = [];
   const pScale = new THREE.Vector3();
   const pPos = new THREE.Vector3();
-  for (let s = 20; s < MOUNTAIN_START_S - 20; s += 56) {
+  for (let s = 20; s < track.totalLength - 20; s += 56) {
     const f = track.getFrameAt(s);
     const h = Math.max(10, f.pos.y + 12);
     for (const side of [-1, 1]) {
@@ -1181,12 +1180,28 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     worldGroup.add(inst);
   }
 
-  // Corrugated weathered shipping containers
+  // Helper: exact minimum horizontal distance from any world (x, z) to the full track centerline
+  const minDistToTrack = (wx: number, wz: number): number => {
+    let bestSq = Infinity;
+    for (let i = 0; i < track.samples.length; i += 2) {
+      const p = track.samples[i].pos;
+      const dx = wx - p.x;
+      const dz = wz - p.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestSq) bestSq = dSq;
+    }
+    return Math.sqrt(bestSq);
+  };
+
+  // Corrugated weathered shipping containers (strictly >= 26m clear of road)
   const containerColors = [0xb83c24, 0x1a5682, 0xc7991e, 0x1b6e60];
   for (let i = 0; i < 12; i++) {
     const s = 40 + i * 26;
     const side = i % 3 === 0 ? 1 : -1;
     const f = track.getFrameAt(s);
+    const bx = f.pos.x + f.right.x * side * 30;
+    const bz = f.pos.z + f.right.z * side * 30;
+    if (minDistToTrack(bx, bz) < 26) continue;
     const cMat = new THREE.MeshStandardMaterial({
       color: containerColors[i % containerColors.length],
       normalMap: textures.containerNormal,
@@ -1196,23 +1211,25 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
       metalness: 0.32,
     });
     const box = new THREE.Mesh(new THREE.BoxGeometry(6.5, 4.4, 15.0), cMat);
-    box.position.copy(f.pos).addScaledVector(f.right, side * 26);
-    box.position.y = -3 + (i % 2) * 4.5;
+    box.position.set(bx, -3 + (i % 2) * 4.5, bz);
     box.receiveShadow = true;
     worldGroup.add(box);
   }
 
-  // Skeletal lattice-boom harbour cranes (replaces solid red boxes!)
+  // Skeletal lattice-boom harbour cranes (strictly >= 70m clear of road)
   for (const s of [160, 290]) {
     const f = track.getFrameAt(s);
+    const cx = f.pos.x - 105;
+    const cz = f.pos.z;
+    if (minDistToTrack(cx, cz) < 70) continue;
     const crane = new THREE.Group();
-    crane.position.set(f.pos.x - 95, -10, f.pos.z);
+    crane.position.set(cx, -10, cz);
 
     // 4-chord lattice mast
-    for (const cx of [-1.2, 1.2]) {
-      for (const cz of [-1.2, 1.2]) {
+    for (const dx of [-1.2, 1.2]) {
+      for (const dz of [-1.2, 1.2]) {
         const chord = new THREE.Mesh(new THREE.BoxGeometry(0.45, 44, 0.45), bridgeRedMat);
-        chord.position.set(cx, 22, cz);
+        chord.position.set(dx, 22, dz);
         crane.add(chord);
       }
     }
@@ -1239,7 +1256,7 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     worldGroup.add(crane);
   }
 
-  // ---------- 8. RIDGED-NOISE ALPINE MOUNTAINS & GROUNDED 3-TIER PINE FOREST ----------
+  // ---------- 8. RIDGED-NOISE ALPINE MOUNTAINS & GROUNDED 3-TIER PINE FOREST (ZERO TRACK OVERLAP!) ----------
   const rockMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.rockMap,
@@ -1266,6 +1283,7 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
   const pineTopMat = new THREE.MeshStandardMaterial({ color: 0x264836, roughness: 0.86, envMapIntensity: 0.35 });
 
   const treeMatrices: THREE.Matrix4[] = [];
+  const placedMountains: { x: number; z: number; maxR: number }[] = [];
 
   let seed = 42;
   const rand = () => {
@@ -1273,8 +1291,13 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     return (seed - 1) / 2147483646;
   };
 
-  // Multi-octave Ridged Noise sculpted mountains (no smooth clay blobs, zero floating trees!)
+  // Multi-octave Ridged Noise sculpted mountains kept STRICTLY far in the background (>= 72m outside track!)
   const addMountain = (x: number, yBase: number, z: number, radius: number, height: number, addTrees: boolean) => {
+    const maxOuterR = radius * 1.18;
+    // Reject any mountain whose skirt would come closer than 72m to ANY point on the circuit
+    if (minDistToTrack(x, z) - maxOuterR < 72) return;
+
+    placedMountains.push({ x, z, maxR: maxOuterR });
     const geo = new THREE.SphereGeometry(1, 24, 16, 0, Math.PI * 2, 0, Math.PI * 0.56);
     const posAttr = geo.attributes.position;
     const colors: number[] = [];
@@ -1282,7 +1305,6 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     const evalDisplaced = (ux: number, uy: number, uz: number): { px: number; py: number; pz: number; ridge: number } => {
       const rNoise = ridgedFbm3(ux * 1.65 + x * 0.013, uy * 1.4, uz * 1.65 + z * 0.013, 4);
       const radial = Math.hypot(ux, uz);
-      // Taper cleanly at skirt while sharpening upper peaks via ridged noise
       const ridgeShape = 0.72 + rNoise * 0.58;
       const peakLift = Math.pow(Math.max(0, uy), 1.35) * rNoise * 0.55;
       const px = ux * radius * (0.86 + rNoise * 0.24);
@@ -1318,7 +1340,6 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     m.receiveShadow = true;
     worldGroup.add(m);
 
-    // Sample the EXACT same ridged-noise surface height so EVERY tree is firmly grounded!
     if (addTrees) {
       const count = 34;
       for (let i = 0; i < count; i++) {
@@ -1328,10 +1349,12 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
         const uz = Math.sin(ang) * frac;
         const uy = Math.sqrt(Math.max(0.01, 1 - frac * frac));
         const d = evalDisplaced(ux, uy, uz);
+        const tx = x + d.px;
+        const tz = z + d.pz;
+        if (minDistToTrack(tx, tz) < HALF_ROAD + 22) continue;
         const sc = 0.78 + rand() * 0.92;
-        // Sink trunk root 1.8m into the terrain slope so zero gap on steep cliffs!
         tmpM.compose(
-          new THREE.Vector3(x + d.px, yBase + d.py - 1.8, z + d.pz),
+          new THREE.Vector3(tx, yBase + d.py - 1.8, tz),
           new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rand() * Math.PI * 2),
           new THREE.Vector3(sc, sc, sc)
         );
@@ -1340,41 +1363,23 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     }
   };
 
-  for (let s = 480; s < track.totalLength + 240; s += 190) {
+  // Push mountains cleanly outward to frame the horizon (zero road overlaps, opens up Bay planar water!)
+  for (let s = 480; s < track.totalLength + 240; s += 210) {
     const f = track.getFrameAt(Math.min(s, track.totalLength - 10));
-    const inMountain = s >= MOUNTAIN_START_S - 180 && s <= MOUNTAIN_END_S + 200;
+    const inMountain = s >= MOUNTAIN_START_S - 120 && s <= MOUNTAIN_END_S + 200;
 
-    if (s < BRIDGE_START_S + 80 || s > BAY_START_S - 120) {
-      const dist = inMountain ? 105 + rand() * 35 : 220 + rand() * 85;
-      const rad = inMountain ? 92 + rand() * 25 : 145 + rand() * 50;
-      const h = inMountain ? 82 + rand() * 42 : 112 + rand() * 58;
+    if (s < BRIDGE_START_S - 40 || s > BAY_END_S - 80) {
+      const dist = inMountain ? 245 + rand() * 45 : 310 + rand() * 85;
+      const rad = inMountain ? 105 + rand() * 28 : 135 + rand() * 42;
+      const h = inMountain ? 92 + rand() * 48 : 112 + rand() * 54;
       addMountain(f.pos.x - f.right.x * dist, -14, f.pos.z - f.right.z * dist, rad, h, true);
     }
 
-    if (inMountain || (s >= TUNNEL_START_S - 20 && s <= TUNNEL_END_S + 80)) {
-      const dist = inMountain ? 98 + rand() * 30 : 140 + rand() * 40;
-      const rad = inMountain ? 88 + rand() * 24 : 120 + rand() * 35;
-      const h = inMountain ? 88 + rand() * 40 : 98 + rand() * 45;
+    if (inMountain) {
+      const dist = 250 + rand() * 50;
+      const rad = 102 + rand() * 28;
+      const h = 95 + rand() * 45;
       addMountain(f.pos.x + f.right.x * dist, -14, f.pos.z + f.right.z * dist, rad, h, true);
-    }
-  }
-
-  for (let s = MOUNTAIN_START_S - 120; s < track.totalLength - 20; s += 14) {
-    const f = track.getFrameAt(s);
-    for (const side of [-1, 1]) {
-      for (let k = 0; k < 2; k++) {
-        const d = HALF_ROAD + 8 + k * 9 + rand() * 8;
-        const px = f.pos.x + f.right.x * side * d;
-        const pz = f.pos.z + f.right.z * side * d;
-        const py = f.pos.y - 2.6 + k * 1.8 + rand() * 1.2;
-        const sc = 0.78 + rand() * 0.75;
-        tmpM.compose(
-          new THREE.Vector3(px, py, pz),
-          new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rand() * Math.PI * 2),
-          new THREE.Vector3(sc, sc, sc)
-        );
-        treeMatrices.push(tmpM.clone());
-      }
     }
   }
 
@@ -1390,7 +1395,7 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
   });
   worldGroup.add(trunkInst, lowInst, midInst, topInst);
 
-  // ---------- 9. SKYSCRAPER CITY SKYLINE (glass curtain wall + glowing HDR emissive windows + beacons!) ----------
+  // ---------- 9. SKYSCRAPER CITY SKYLINE (far in background, zero overlap with track OR mountains!) ----------
   const cityMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.buildingMap,
@@ -1403,10 +1408,10 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     envMapIntensity: 1.0,
   });
   const cityLocations = [
-    { x: 340, z: -680 },
-    { x: 360, z: -1650 },
-    { x: -160, z: -2220 },
-    { x: 310, z: -2520 },
+    { x: 460, z: -720 },
+    { x: 490, z: -1620 },
+    { x: -340, z: -2220 },
+    { x: 430, z: -2580 },
   ];
   for (const cluster of cityLocations) {
     for (let i = 0; i < 10; i++) {
@@ -1415,6 +1420,11 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
       const d = 18 + rand() * 26;
       const bx = cluster.x + (rand() - 0.5) * 140;
       const bz = cluster.z + (rand() - 0.5) * 140;
+
+      // Ensure every skyscraper stays strictly far from the track AND outside every mountain!
+      if (minDistToTrack(bx, bz) < 220) continue;
+      const footR = Math.max(w, d) * 0.85;
+      if (placedMountains.some((m) => Math.hypot(bx - m.x, bz - m.z) < m.maxR + footR)) continue;
 
       const bldg = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), cityMat);
       bldg.position.set(bx, h * 0.45 - 10, bz);

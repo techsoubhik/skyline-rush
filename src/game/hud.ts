@@ -8,10 +8,16 @@ export interface InputState {
   nitro: boolean;
 }
 
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+export type Difficulty = 'easy' | 'medium' | 'hard';
+
 export interface HudCallbacks {
   onStartRace: () => void;
   onToggleCamera: () => void;
   onToggleSound: () => void;
+  onToggleVibration: () => void;
+  onSetQuality: (q: GraphicsQuality) => void;
+  onSetDifficulty: (d: Difficulty) => void;
   onPause: () => void;
   onResume: () => void;
   onRestart: () => void;
@@ -61,6 +67,9 @@ export class GameHud {
   private camBtn: HTMLButtonElement;
   private soundBtn: HTMLButtonElement;
   private menuSoundBtn: HTMLButtonElement;
+  private menuVibBtn: HTMLButtonElement;
+  private qualityBtns: HTMLButtonElement[] = [];
+  private diffBtns: HTMLButtonElement[] = [];
   private nitroBtn: HTMLButtonElement;
   private btnMap: Record<keyof InputState, HTMLButtonElement>;
 
@@ -204,9 +213,14 @@ export class GameHud {
             <span class="brand-kicker">Golden Hour Sprint</span>
             <h1 class="brand-title">SKYLINE <span class="accent">RUSH</span></h1>
           </div>
-          <button type="button" class="slant-btn" id="menu-sound-btn" aria-label="Toggle sound">
-            <span>SFX ON</span>
-          </button>
+          <div class="menu-top-actions">
+            <button type="button" class="slant-btn" id="menu-vib-btn" aria-label="Toggle vibration">
+              <span>VIB ON</span>
+            </button>
+            <button type="button" class="slant-btn" id="menu-sound-btn" aria-label="Toggle sound">
+              <span>SFX ON</span>
+            </button>
+          </div>
         </div>
 
         <div class="menu-bottom">
@@ -224,12 +238,26 @@ export class GameHud {
               </div>
             </div>
           </div>
+          <div class="menu-opts-row">
+            <div class="opt-group" role="group" aria-label="Graphics quality">
+              <span class="opt-label">GFX</span>
+              <button type="button" class="opt-pill" data-quality="low"><span>LOW</span></button>
+              <button type="button" class="opt-pill is-active" data-quality="medium"><span>MED</span></button>
+              <button type="button" class="opt-pill" data-quality="high"><span>HIGH</span></button>
+            </div>
+            <div class="opt-group" role="group" aria-label="Difficulty">
+              <span class="opt-label">AI</span>
+              <button type="button" class="opt-pill is-diff" data-diff="easy"><span>EASY</span></button>
+              <button type="button" class="opt-pill is-diff is-active" data-diff="medium"><span>MED</span></button>
+              <button type="button" class="opt-pill is-diff" data-diff="hard"><span>HARD</span></button>
+            </div>
+          </div>
           <button type="button" class="cta-btn" id="btn-start">
             <span>START RACE</span>
           </button>
           <div class="menu-footnote">
-            <span>Auto-accel &middot; Drift builds N2O &middot; 310 KM/H</span>
-            <span>Original Procedural 3D Car</span>
+            <span>Auto-accel &middot; Drift builds N2O &amp; combo &middot; Best-lap Ghost</span>
+            <span>"Orange Track Special" by <a href="https://vinish.dev/free-3d-models/" target="_blank" rel="noopener noreferrer">vinish.dev</a>, CC BY 4.0</span>
           </div>
         </div>
       </section>
@@ -306,6 +334,9 @@ export class GameHud {
     this.camBtn = root.querySelector('#btn-cam')!;
     this.soundBtn = root.querySelector('#btn-sound')!;
     this.menuSoundBtn = root.querySelector('#menu-sound-btn')!;
+    this.menuVibBtn = root.querySelector('#menu-vib-btn')!;
+    this.qualityBtns = Array.from(root.querySelectorAll('[data-quality]'));
+    this.diffBtns = Array.from(root.querySelectorAll('[data-diff]'));
     this.nitroBtn = root.querySelector('#btn-nitro')!;
 
     this.btnMap = {
@@ -327,6 +358,21 @@ export class GameHud {
     this.camBtn.addEventListener('click', cb.onToggleCamera);
     this.soundBtn.addEventListener('click', cb.onToggleSound);
     this.menuSoundBtn.addEventListener('click', cb.onToggleSound);
+    this.menuVibBtn.addEventListener('click', cb.onToggleVibration);
+    this.qualityBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const q = btn.dataset.quality as GraphicsQuality;
+        this.setQuality(q);
+        cb.onSetQuality(q);
+      });
+    });
+    this.diffBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const d = btn.dataset.diff as Difficulty;
+        this.setDifficulty(d);
+        cb.onSetDifficulty(d);
+      });
+    });
     root.querySelector('#btn-pause')!.addEventListener('click', cb.onPause);
     root.querySelector('#btn-resume')!.addEventListener('click', cb.onResume);
     root.querySelector('#btn-restart')!.addEventListener('click', cb.onRestart);
@@ -441,6 +487,23 @@ export class GameHud {
     this.soundBtn.querySelector('span')!.textContent = muted ? 'MUTE' : 'SFX';
     this.menuSoundBtn.classList.toggle('is-muted', muted);
     this.menuSoundBtn.querySelector('span')!.textContent = muted ? 'SFX OFF' : 'SFX ON';
+  }
+
+  public setVibrationEnabled(enabled: boolean): void {
+    this.menuVibBtn.classList.toggle('is-muted', !enabled);
+    this.menuVibBtn.querySelector('span')!.textContent = enabled ? 'VIB ON' : 'VIB OFF';
+  }
+
+  public setQuality(q: GraphicsQuality): void {
+    this.qualityBtns.forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.quality === q);
+    });
+  }
+
+  public setDifficulty(d: Difficulty): void {
+    this.diffBtns.forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.diff === d);
+    });
   }
 
   public setCameraLabel(label: string): void {
