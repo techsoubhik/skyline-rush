@@ -467,6 +467,23 @@ export class VehicleSim {
       this.wheels[i].groundOffsetY = 0;
     }
 
+    this.curr.bodyPitch = 0;
+    this.curr.bodyRoll = 0;
+    this.curr.bodyHeave = 0;
+    this.curr.drifting = false;
+    this.curr.driftIntensity = 0;
+    this.curr.driftAngleDeg = 0;
+    this.curr.groundedCount = 4;
+    this.curr.airborne = false;
+    this.curr.frontSlipMax = 0;
+    this.curr.rearSlipMax = 0;
+    this.curr.frontSurface = 'tarmac';
+    this.curr.rearSurface = 'tarmac';
+    this.curr.scraping = false;
+    this.curr.wallSide = 0;
+    this.curr.frontGripEffective = this.config.tyre.frontGripScale;
+    this.curr.rearGripEffective = this.config.tyre.rearGripScale;
+
     this.writeSnapshot(this.curr, 0, 0, 0, false);
     copySnapshot(this.prev, this.curr);
     copySnapshot(this.render, this.curr);
@@ -1361,8 +1378,17 @@ export class VehicleSim {
       const impactIntoWall = vNormal * side;
 
       if (impactIntoWall > 0) {
-        const bounce = -side * Math.max(1.8, impactIntoWall * this.config.assists.wallBounce);
-        const keepTang = Math.max(10, vTang * lerp(1.0, this.config.assists.wallSlideKeep, dt * 8));
+        // Gate minimum bounce velocity to initial contact so continuous wall scrapes glide cleanly without chatter
+        const bounce = -side * (
+          !this.lastFrameScrape && impactIntoWall > 1.2
+            ? Math.max(1.2, impactIntoWall * this.config.assists.wallBounce)
+            : impactIntoWall * 0.15
+        );
+        const slideFactor = lerp(1.0, this.config.assists.wallSlideKeep, dt * 8);
+        const keepTang =
+          vTang > 14
+            ? Math.max(10, vTang * slideFactor)
+            : vTang * slideFactor;
         this.vx = this.tmpTan.x * keepTang + this.tmpRight.x * bounce;
         this.vz = this.tmpTan.z * keepTang + this.tmpRight.z * bounce;
 

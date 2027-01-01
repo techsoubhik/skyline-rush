@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
-import { FXAAPass } from 'three/examples/jsm/postprocessing/FXAAPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
@@ -129,7 +128,7 @@ const CINEMATIC_GRADE_SHADER = {
       vec2 dir = vUv - center;
       float dist = length(dir);
       // Edge-only blur mask: keep the player car and road center razor-sharp!
-      float edgeMask = smoothstep(0.28, 0.72, dist);
+      float edgeMask = smoothstep(0.32, 0.78, dist);
 
       vec3 col = vec3(0.0);
       float blur = uBlurAmount * edgeMask;
@@ -157,29 +156,26 @@ const CINEMATIC_GRADE_SHADER = {
         col.b = mix(col.b, bCh, 0.5);
       }
 
-      // Cinematic color grading (linear HDR pre-ACES)
+      // Clean linear HDR color grading pre-ACES (no grain noise fuzz!)
       float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
       float shMask = 1.0 - smoothstep(0.0, 0.36, lum);
       float hiMask = smoothstep(0.28, 1.15, lum);
 
-      vec3 outShadow = vec3(0.92, 0.99, 1.08);
-      vec3 outHighlight = vec3(1.09, 1.01, 0.91);
-      vec3 tunShadow = vec3(0.82, 0.98, 1.14);
+      vec3 outShadow = vec3(0.95, 0.99, 1.05);
+      vec3 outHighlight = vec3(1.06, 1.01, 0.94);
+      vec3 tunShadow = vec3(0.86, 0.98, 1.10);
       vec3 tunHighlight = vec3(1.02, 1.04, 1.08);
 
       vec3 shGain = mix(outShadow, tunShadow, uTunnelMix);
       vec3 hiGain = mix(outHighlight, tunHighlight, uTunnelMix);
-      col *= mix(vec3(1.0), shGain, shMask * 0.6);
-      col *= mix(vec3(1.0), hiGain, hiMask * 0.5);
+      col *= mix(vec3(1.0), shGain, shMask * 0.5);
+      col *= mix(vec3(1.0), hiGain, hiMask * 0.45);
 
-      col = mix(vec3(lum), col, mix(1.08, 1.14, uTunnelMix));
+      col = mix(vec3(lum), col, mix(1.06, 1.12, uTunnelMix));
       col = max(vec3(0.0), min(col, vec3(4.5)));
 
-      float vig = smoothstep(1.05, 0.34, dist * (1.16 + uVignette * 0.3));
+      float vig = smoothstep(1.08, 0.42, dist * (1.1 + uVignette * 0.25));
       col *= mix(1.0 - uVignette, 1.0, vig);
-
-      float grain = (hash(vUv * 640.0 + fract(uTime * 13.7)) - 0.5) * 0.01;
-      col = max(vec3(0.0), col + grain);
 
       gl_FragColor = vec4(col, 1.0);
     }
@@ -200,7 +196,6 @@ export class GameEngine {
   private composer: EffectComposer;
   private bloomPass: UnrealBloomPass;
   private gradePass: ShaderPass;
-  private fxaaPass: FXAAPass;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private track: Track;
@@ -228,7 +223,7 @@ export class GameEngine {
   private mpCountdownActive = false;
   private mpProgressSendTimer = 0;
   private mpStandingsTimer = 0;
-  private mpRemoteVisuals = new Map<string, { visual: CarVisual; tagEl: HTMLElement; colorHex: number; carId: string; realModel: boolean }>();
+  private mpRemoteVisuals = new Map<string, { visual: CarVisual; tagEl: HTMLElement; tagSpan: HTMLSpanElement; colorHex: number; carId: string; realModel: boolean }>();
   private profileService = new ProfileService();
   private profileUI!: ProfileUI;
   private garageUI!: GarageUI;
@@ -379,12 +374,12 @@ export class GameEngine {
     this.renderer.setPixelRatio(this.currentPixelRatio);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = this.quality !== 'low';
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.scene = new THREE.Scene();
-    this.fog = new THREE.FogExp2(0xcab59c, 0.00072);
+    this.fog = new THREE.FogExp2(0xc9b8a3, 0.00048);
     this.scene.fog = this.fog;
 
     this.camera = new THREE.PerspectiveCamera(60, 1, 0.4, 2400);
@@ -393,14 +388,14 @@ export class GameEngine {
     this.textures = buildGameTextures(this.renderer);
     this.scene.background = this.textures.skyMap;
     this.scene.environment = this.textures.envMap;
-    this.scene.environmentIntensity = 0.82;
+    this.scene.environmentIntensity = 0.88;
 
     // Golden-hour HDRI-balanced lighting rig with crisp side-angled dynamic sun shadow map
-    this.hemiLight = new THREE.HemisphereLight(0xb8d0ea, 0x222933, 0.78);
+    this.hemiLight = new THREE.HemisphereLight(0xc2d8f0, 0x2a313c, 0.86);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xffcb85, 1.95);
-    this.sunLight.position.set(-45, 78, -95);
+    this.sunLight = new THREE.DirectionalLight(0xffcf8a, 2.05);
+    this.sunLight.position.set(-55, 82, -72);
     this.sunLight.castShadow = this.quality !== 'low';
     const shSize = this.quality === 'high' ? 2048 : 1024;
     this.sunLight.shadow.mapSize.set(shSize, shSize);
@@ -411,14 +406,14 @@ export class GameEngine {
     this.sunLight.shadow.camera.right = shHalf;
     this.sunLight.shadow.camera.top = shHalf;
     this.sunLight.shadow.camera.bottom = -shHalf;
-    this.sunLight.shadow.bias = -0.0005;
-    this.sunLight.shadow.normalBias = 0.04;
+    this.sunLight.shadow.bias = -0.00045;
+    this.sunLight.shadow.normalBias = 0.035;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    // Subtle cool sky rim light behind player so clearcoat curves pop against shadows
-    const rimLight = new THREE.DirectionalLight(0x7fb4eb, 0.58);
-    rimLight.position.set(-120, 90, 260);
+    // Subtle cool sky key/rim behind player so car rear planes and clearcoat pop against asphalt
+    const rimLight = new THREE.DirectionalLight(0x9ac6f5, 0.88);
+    rimLight.position.set(65, 95, 220);
     this.scene.add(rimLight);
 
     // Dynamic tunnel accent lights carried near the player car
@@ -426,20 +421,22 @@ export class GameEngine {
     this.tunnelWarmLight = new THREE.PointLight(0xff8a30, 0, 44, 1.4);
     this.scene.add(this.tunnelGlowLight, this.tunnelWarmLight);
 
-    // Cinematic HDR Post-Processing Pipeline (tight bloom + edge-only motion blur + color grade + OutputPass + sharp FXAA)
+    // High-quality HDR Post-Processing Pipeline (used on HIGH quality; LOW/MED use ultra-sharp direct MSAA path!)
+    const msaaSamples = this.renderer.capabilities.isWebGL2
+      ? Math.min(4, this.renderer.capabilities.maxSamples)
+      : 0;
     const rt = new THREE.WebGLRenderTarget(1, 1, {
       type: THREE.HalfFloatType,
-      samples: 0,
+      samples: msaaSamples,
     });
     this.composer = new EffectComposer(this.renderer, rt);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.16, 0.24, 1.42);
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.12, 0.22, 1.55);
     this.composer.addPass(this.bloomPass);
     this.gradePass = new ShaderPass(CINEMATIC_GRADE_SHADER);
+    this.gradePass.uniforms.uVignette.value = 0.14;
     this.composer.addPass(this.gradePass);
     this.composer.addPass(new OutputPass());
-    this.fxaaPass = new FXAAPass();
-    this.composer.addPass(this.fxaaPass);
 
     this.world = buildWorld(this.scene, this.track, this.textures);
     this.config = this.loadTuningConfig();
@@ -662,6 +659,7 @@ export class GameEngine {
         );
         this.ghostVisual.root.visible = false;
         this.scene.add(this.ghostVisual.root);
+        this.renderer.compile(this.scene, this.camera);
       })
       .catch((err) => {
         console.warn('Failed to load Orange Track Special GLB:', err);
@@ -673,6 +671,7 @@ export class GameEngine {
         this.countachGltf = gltf;
         if (this.selectedCarId === 'countach-lpi-800-4') {
           this.applyPlayerCarSelection(this.selectedCarId);
+          this.renderer.compile(this.scene, this.camera);
         }
         if (this.mpRoomSnap) {
           this.syncRemoteVisuals(this.mpRoomSnap);
@@ -722,7 +721,7 @@ export class GameEngine {
   private getMaxDprForQuality(): number {
     const dev = window.devicePixelRatio || 1;
     if (this.quality === 'low') return 1.0;
-    if (this.quality === 'medium') return Math.min(dev, 1.5);
+    if (this.quality === 'medium') return Math.min(dev, 1.75);
     return Math.min(dev, 2.0);
   }
 
@@ -745,7 +744,7 @@ export class GameEngine {
       this.sunLight.shadow.map = null;
     }
     this.world.setReflectorVisible(q === 'high');
-    this.bloomPass.enabled = q !== 'low';
+    this.bloomPass.enabled = q === 'high';
     this.resize();
   }
 
@@ -1227,6 +1226,15 @@ export class GameEngine {
     this.lastPlayerRank = 3;
     this.lastAlertCooldown = 0;
     this.scrapeCooldown = 0;
+    this.sprayCooldown = 0;
+    this.skidCooldown = 0;
+    this.tunnelMix = 0;
+    this.controls.clear();
+    for (const r of this.racers) {
+      r.visual.bodyTilt.rotation.set(0, 0, 0);
+      r.visual.shadowMesh.position.y = 0.018;
+      r.visual.tailGlowMesh.position.y = 0.032;
+    }
     this.currentGhost = [];
     this.ghostRecordTimer = 0;
     if (this.ghostVisual) this.ghostVisual.root.visible = false;
@@ -1242,10 +1250,6 @@ export class GameEngine {
     this.composer.setSize(w, h);
     this.composer.setPixelRatio(pr);
     this.bloomPass.resolution.set(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
-    const fxaaRes = this.fxaaPass?.material?.uniforms?.['resolution'];
-    if (fxaaRes) {
-      fxaaRes.value.set(1 / Math.max(1, w * pr), 1 / Math.max(1, h * pr));
-    }
 
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
@@ -1465,12 +1469,13 @@ export class GameEngine {
         const tagEl = document.createElement('div');
         tagEl.className = 'mp-car-tag sr-car-tag';
         tagEl.innerHTML = `${renderAvatarHtml(p.avatarId, 18)}<span></span>`;
-        tagEl.querySelector('span')!.textContent = p.name;
+        const tagSpan = tagEl.querySelector('span')!;
+        tagSpan.textContent = p.name;
         tagEl.style.borderBottomColor = p.color;
         tagEl.style.borderBottomWidth = '2px';
         this.hud.mpNameTagsLayer.appendChild(tagEl);
 
-        this.mpRemoteVisuals.set(p.uid, { visual, tagEl, colorHex: p.colorHex, carId: carDef.id, realModel: hasRealAsset });
+        this.mpRemoteVisuals.set(p.uid, { visual, tagEl, tagSpan, colorHex: p.colorHex, carId: carDef.id, realModel: hasRealAsset });
       }
     }
 
@@ -1540,8 +1545,8 @@ export class GameEngine {
         entry.tagEl.style.display = 'block';
         entry.tagEl.style.transform = `translate(-50%, -100%) translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
         entry.tagEl.classList.toggle('is-dc', rs.disconnected);
-        const tagSpan = entry.tagEl.querySelector('span');
-        if (tagSpan) tagSpan.textContent = rs.disconnected ? `${p.name} (DC)` : p.name;
+        const label = rs.disconnected ? `${p.name} (DC)` : p.name;
+        if (entry.tagSpan.textContent !== label) entry.tagSpan.textContent = label;
       } else {
         entry.tagEl.style.display = 'none';
       }
@@ -1865,12 +1870,17 @@ export class GameEngine {
     this.tmpBasis.makeBasis(this.tmpRight, this.tmpUp, this.tmpNegTan);
     if (r.isPlayer) {
       const snap = this.vehicle.render;
-      r.visual.root.position.set(snap.wx, snap.wy + snap.bodyHeave, snap.wz);
+      const rollLift = Math.abs(Math.sin(snap.bodyRoll)) * 0.42;
+      r.visual.root.position.set(snap.wx, snap.wy + snap.bodyHeave + rollLift, snap.wz);
       r.visual.root.quaternion.setFromRotationMatrix(this.tmpBasis);
       r.visual.root.rotateY(snap.yawOffset);
       // Real suspension pitch (dive under braking / squat on launch) & roll outward in corners
       r.visual.bodyTilt.rotation.z = snap.bodyRoll;
       r.visual.bodyTilt.rotation.x = -snap.bodyPitch;
+      // Keep contact shadow & taillight reflection glued to the road plane regardless of heave/roll
+      const groundComp = -(snap.bodyHeave + rollLift);
+      r.visual.shadowMesh.position.y = 0.018 + groundComp;
+      r.visual.tailGlowMesh.position.y = 0.032 + groundComp;
     } else {
       r.visual.root.position.copy(this.tmpPos).addScaledVector(this.tmpRight, r.x);
       r.visual.root.quaternion.setFromRotationMatrix(this.tmpBasis);
@@ -2008,16 +2018,16 @@ export class GameEngine {
     const targetMix = inTunnel ? 1.0 : 0.0;
     this.tunnelMix = THREE.MathUtils.lerp(this.tunnelMix, targetMix, Math.min(1, dt * 4.5));
 
-    const targetFogDensity = inTunnel ? 0.0028 : 0.00072;
+    const targetFogDensity = inTunnel ? 0.0026 : 0.00048;
     this.fog.density = THREE.MathUtils.lerp(this.fog.density, targetFogDensity, Math.min(1, dt * 4));
-    this.tmpFogColor.setHex(inTunnel ? 0x0d1724 : 0xcab59c);
+    this.tmpFogColor.setHex(inTunnel ? 0x0d1724 : 0xc9b8a3);
     this.fog.color.lerp(this.tmpFogColor, Math.min(1, dt * 4));
 
-    this.hemiLight.intensity = THREE.MathUtils.lerp(this.hemiLight.intensity, inTunnel ? 0.42 : 0.78, dt * 4);
-    this.sunLight.intensity = THREE.MathUtils.lerp(this.sunLight.intensity, inTunnel ? 0.18 : 1.95, dt * 4);
-    this.scene.environmentIntensity = 0.82 * (1 - this.tunnelMix) + 0.24 * this.tunnelMix;
+    this.hemiLight.intensity = THREE.MathUtils.lerp(this.hemiLight.intensity, inTunnel ? 0.44 : 0.86, dt * 4);
+    this.sunLight.intensity = THREE.MathUtils.lerp(this.sunLight.intensity, inTunnel ? 0.22 : 2.05, dt * 4);
+    this.scene.environmentIntensity = 0.88 * (1 - this.tunnelMix) + 0.24 * this.tunnelMix;
     this.world.setTunnelMix(this.tunnelMix);
-    this.world.sunFlare.material.opacity = 0.42 * (1 - this.tunnelMix * 0.92);
+    this.world.sunFlare.material.opacity = 0.36 * (1 - this.tunnelMix * 0.92);
 
     // Move cyan & orange dynamic neon lights along with car inside tunnel so glossy clearcoat gleams!
     const targetNeon = inTunnel ? 44 : 0;
@@ -2036,49 +2046,50 @@ export class GameEngine {
 
     if (this.mode !== 'racing' || this.reducedMotion || !this.config.camera.motionBlur) return;
     const kmh = this.player.speedMs * 3.6;
-    const intensity = THREE.MathUtils.clamp((kmh - 150) / 170, 0, 1);
+    const intensity = THREE.MathUtils.clamp((kmh - 155) / 165, 0, 1);
     const nitroBoost = this.player.nitroActive ? 0.55 : 0;
-    const total = THREE.MathUtils.clamp(intensity + nitroBoost, 0, 1.35);
+    const total = THREE.MathUtils.clamp(intensity + nitroBoost, 0, 1.25);
     if (total <= 0.04) return;
 
     const cx = w * 0.5;
     const cy = h * 0.44;
     const maxR = Math.hypot(cx, cy);
 
-    // Soft radial vignette edge blur feel at high speed
-    const vig = ctx.createRadialGradient(cx, cy, maxR * 0.34, cx, cy, maxR);
-    vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, this.player.nitroActive ? `rgba(14, 48, 72, ${0.26 * total})` : `rgba(8, 12, 22, ${0.20 * total})`);
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, w, h);
-
-    // Crisp radiating motion-blur speed lines
+    // Zero-allocation batched radial speed lines (eliminates 42 createLinearGradient calls/frame!)
     ctx.save();
     ctx.lineCap = 'round';
-    for (const line of this.speedLines) {
+    ctx.lineWidth = Math.max(1.2, (this.player.nitroActive ? 2.6 : 1.8) * (w / 420));
+
+    const alpha = Math.min(0.32, 0.20 * total).toFixed(3);
+    // Pass 1: Warm speed streaks
+    ctx.strokeStyle = `rgba(255, 242, 222, ${alpha})`;
+    ctx.beginPath();
+    for (let i = 0; i < this.speedLines.length; i++) {
+      const line = this.speedLines[i];
       line.radius += line.speed * (0.45 + total) * dt * 1.4;
       if (line.radius > 1.15) {
-        line.radius = 0.28 + Math.random() * 0.16;
+        line.radius = 0.34 + Math.random() * 0.16;
       }
+      if (this.player.nitroActive && Math.sin(line.angle * 5) > 0) continue;
       const r0 = line.radius * maxR;
-      const r1 = (line.radius + line.len * (0.7 + total * 0.7)) * maxR;
-      const x0 = cx + Math.cos(line.angle) * r0;
-      const y0 = cy + Math.sin(line.angle) * r0;
-      const x1 = cx + Math.cos(line.angle) * r1;
-      const y1 = cy + Math.sin(line.angle) * r1;
+      const r1 = (line.radius + line.len * (0.7 + total * 0.65)) * maxR;
+      ctx.moveTo(cx + Math.cos(line.angle) * r0, cy + Math.sin(line.angle) * r0);
+      ctx.lineTo(cx + Math.cos(line.angle) * r1, cy + Math.sin(line.angle) * r1);
+    }
+    ctx.stroke();
 
-      const grad = ctx.createLinearGradient(x0, y0, x1, y1);
-      const isCyan = this.player.nitroActive && Math.sin(line.angle * 5) > 0;
-      const rgb = isCyan ? '36, 240, 255' : '255, 242, 222';
-      grad.addColorStop(0, `rgba(${rgb}, 0)`);
-      grad.addColorStop(0.65, `rgba(${rgb}, ${(0.22 * total).toFixed(3)})`);
-      grad.addColorStop(1, `rgba(${rgb}, 0)`);
-
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = Math.max(1.2, (this.player.nitroActive ? 3.1 : 2.1) * (w / 420));
+    // Pass 2: Electric cyan nitro streaks
+    if (this.player.nitroActive) {
+      ctx.strokeStyle = `rgba(36, 240, 255, ${Math.min(0.38, 0.26 * total).toFixed(3)})`;
       ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
+      for (let i = 0; i < this.speedLines.length; i++) {
+        const line = this.speedLines[i];
+        if (Math.sin(line.angle * 5) <= 0) continue;
+        const r0 = line.radius * maxR;
+        const r1 = (line.radius + line.len * (0.75 + total * 0.7)) * maxR;
+        ctx.moveTo(cx + Math.cos(line.angle) * r0, cy + Math.sin(line.angle) * r0);
+        ctx.lineTo(cx + Math.cos(line.angle) * r1, cy + Math.sin(line.angle) * r1);
+      }
       ctx.stroke();
     }
     ctx.restore();
@@ -2126,34 +2137,15 @@ export class GameEngine {
   }
 
   private adaptResolution(dt: number): void {
+    // Keep render resolution locked crisp at native DPR tier (no blurry 0.85 drops or mid-race target reallocations!)
+    // On HIGH quality only, gracefully fall back from planar Reflector to the fast ocean shader if FPS drops badly.
     this.emaDt = this.emaDt * 0.92 + dt * 0.08;
     this.adaptTimer += dt;
-    if (this.adaptTimer < 1.2) return;
+    if (this.adaptTimer < 1.5) return;
     this.adaptTimer = 0;
-
-    const maxPr = this.getMaxDprForQuality();
-    const fps = 1 / Math.max(0.001, this.emaDt);
-    let nextPr = this.currentPixelRatio;
-    // Drop resolution ONLY below 40 FPS so phones stay crisp and sharp!
-    if (fps < 40 && nextPr > 0.85) {
-      nextPr = Math.max(0.85, nextPr - 0.15);
-    } else if (fps > 52 && nextPr < maxPr) {
-      nextPr = Math.min(maxPr, nextPr + 0.1);
-    }
-    if (Math.abs(nextPr - this.currentPixelRatio) >= 0.05) {
-      this.currentPixelRatio = nextPr;
-      this.renderer.setPixelRatio(this.currentPixelRatio);
-      this.composer.setPixelRatio(this.currentPixelRatio);
-      const fxaaRes = this.fxaaPass?.material?.uniforms?.['resolution'];
-      if (fxaaRes) {
-        fxaaRes.value.set(
-          1 / Math.max(1, window.innerWidth * this.currentPixelRatio),
-          1 / Math.max(1, window.innerHeight * this.currentPixelRatio)
-        );
-      }
-    }
     if (this.quality === 'high') {
-      this.world.setReflectorVisible(fps > 28);
+      const fps = 1 / Math.max(0.001, this.emaDt);
+      this.world.setReflectorVisible(fps > 30);
     }
   }
 
@@ -2221,16 +2213,17 @@ export class GameEngine {
 
       if (this.isMultiplayer) {
         this.placeRacerMesh(this.player);
+        const snap = this.vehicle.render;
         this.player.visual.updateEffects(
           dt,
-          this.player.speedMs,
+          snap.localVz,
           this.player.steerVisual,
           this.player.braking,
           this.player.nitroActive,
-          this.globalTime
+          this.globalTime,
+          snap.handbrake > 0.2
         );
         // Send compact local state at ~10 Hz (writes ONLY to players/{uid}/state)
-        const snap = this.vehicle.render;
         this.network.sendCarState(
           snap.wx,
           snap.wy + snap.bodyHeave,
@@ -2254,8 +2247,19 @@ export class GameEngine {
           if (!r.isPlayer) {
             const dist = Math.abs(r.s - this.player.s);
             r.visual.setLod(dist > 85 ? 'lod2' : 'lod1');
+            r.visual.updateEffects(dt, r.speedMs, r.steerVisual, r.braking, r.nitroActive, this.globalTime);
+          } else {
+            const snap = this.vehicle.render;
+            r.visual.updateEffects(
+              dt,
+              snap.localVz,
+              r.steerVisual,
+              r.braking,
+              r.nitroActive,
+              this.globalTime,
+              snap.handbrake > 0.2
+            );
           }
-          r.visual.updateEffects(dt, r.speedMs, r.steerVisual, r.braking, r.nitroActive, this.globalTime);
         }
       }
 

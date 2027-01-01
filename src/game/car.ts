@@ -28,6 +28,7 @@ export interface CarVisual {
   flameMats: THREE.MeshBasicMaterial[];
   tailGlowMesh: THREE.Mesh;
   tailGlowMat: THREE.MeshBasicMaterial;
+  shadowMesh: THREE.Mesh;
   lod1Root: THREE.Object3D | null;
   lod2Root: THREE.Object3D | null;
   activeLod: 'lod0' | 'lod1' | 'lod2';
@@ -39,7 +40,8 @@ export interface CarVisual {
     steer: number,
     braking: boolean,
     nitro: boolean,
-    time: number
+    time: number,
+    handbrake?: boolean
   ) => void;
 }
 
@@ -251,6 +253,8 @@ function tuneCarMaterials(
         if (cloned.map) cloned.map.anisotropy = maxAniso;
         if (cloned.normalMap) cloned.normalMap.anisotropy = maxAniso;
         if (cloned.roughnessMap) cloned.roughnessMap.anisotropy = maxAniso;
+        if (cloned.metalnessMap) cloned.metalnessMap.anisotropy = maxAniso;
+        if (cloned.emissiveMap) cloned.emissiveMap.anisotropy = maxAniso;
 
         // Repaint car body shell for AI cars or non-default player colour selection,
         // keeping the original Tangerine metallic flake paint as the default.
@@ -475,6 +479,7 @@ export function buildCarFromGltf(
   };
 
   let wheelAngle = 0;
+  let rearWheelAngle = 0;
   let wingLerp = 0;
   const updateEffects = (
     dt: number,
@@ -482,15 +487,24 @@ export function buildCarFromGltf(
     steer: number,
     braking: boolean,
     nitro: boolean,
-    time: number
+    time: number,
+    handbrake = false
   ) => {
-    // GLB rotated 180° Y -> positive X rotation spins tires forward along -Z
-    wheelAngle += speedMs * dt * 2.85;
+    // GLB rotated 180° Y -> positive X rotation rolls forward along -Z (signed speedMs handles reverse!)
+    const deltaAngle = speedMs * dt * 2.85;
+    wheelAngle += deltaAngle;
+    if (!handbrake) rearWheelAngle += deltaAngle;
     if (livery.isPlayer || livery.isGhost) {
-      for (const w of wheels) w.rotation.x = wheelAngle;
+      for (const w of wheels) {
+        const isRear = w.name.includes('_RL') || w.name.includes('_RR');
+        w.rotation.x = isRear ? rearWheelAngle : wheelAngle;
+      }
       for (const h of frontWheelPivots) h.rotation.y = -steer * 0.30;
     } else {
-      for (const w of allWheels) w.rotation.x = wheelAngle;
+      for (const w of allWheels) {
+        const isRear = w.name.includes('_RL') || w.name.includes('_RR');
+        w.rotation.x = isRear ? rearWheelAngle : wheelAngle;
+      }
       for (const h of allFrontHubs) h.rotation.y = -steer * 0.30;
     }
 
@@ -524,7 +538,7 @@ export function buildCarFromGltf(
       if (nitro) {
         const flicker = 0.82 + 0.42 * Math.sin(time * 62 + i * 2.3);
         const wide = 0.92 + 0.16 * Math.cos(time * 40 + i);
-        fg.scale.set(wide, wide, flicker * (0.95 + speedMs * 0.008));
+        fg.scale.set(wide, wide, flicker * (0.95 + Math.abs(speedMs) * 0.008));
       }
     }
   };
@@ -543,6 +557,7 @@ export function buildCarFromGltf(
     flameMats,
     tailGlowMesh,
     tailGlowMat,
+    shadowMesh,
     lod1Root: lod1Node,
     lod2Root: lod2Node,
     activeLod,
@@ -573,6 +588,17 @@ export function buildCountachFromGltf(
   const wheels: THREE.Object3D[] = [];
   const frontWheelPivots: THREE.Object3D[] = [];
   const brakeMats: THREE.MeshStandardMaterial[] = [];
+  const matCache = new Map<THREE.Material, THREE.Material>();
+
+  const ghostMat = livery.isGhost
+    ? new THREE.MeshBasicMaterial({
+        color: 0x24f0ff,
+        transparent: true,
+        opacity: 0.28,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    : null;
 
   branch.traverse((obj) => {
     if (obj.name === 'wheel_pivot_FL' || obj.name === 'wheel_pivot_FR') {
@@ -586,38 +612,52 @@ export function buildCountachFromGltf(
     mesh.castShadow = !livery.isGhost;
     mesh.receiveShadow = !livery.isGhost;
 
+    if (livery.isGhost && ghostMat) {
+      mesh.material = ghostMat;
+      return;
+    }
+
     const origMat = mesh.material as THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
     if (!origMat) return;
-    const mat = origMat.clone() as THREE.MeshStandardMaterial;
-    const matName = mat.name || '';
+    let cached = matCache.get(origMat);
+    if (!cached) {
+      const mat = origMat.clone();
+      const matName = mat.name || '';
+      if (mat instanceof THREE.MeshStandardMaterial) {
+        if (mat.map) mat.map.anisotropy = maxAniso;
+        if (mat.normalMap) mat.normalMap.anisotropy = maxAniso;
+        if (mat.roughnessMap) mat.roughnessMap.anisotropy = maxAniso;
+        if (mat.metalnessMap) mat.metalnessMap.anisotropy = maxAniso;
+        if (mat.emissiveMap) mat.emissiveMap.anisotropy = maxAniso;
 
-    if (livery.isGhost) {
-      mat.transparent = true;
-      mat.opacity = 0.28;
-      mat.color.setHex(0x24f0ff);
-      mat.emissive.setHex(0x24f0ff);
-      mat.emissiveIntensity = 0.55;
-      mat.depthWrite = false;
-    } else {
-      if (mat.map) mat.map.anisotropy = maxAniso;
-      // Preserve crisp OEM look; only tint the main bright body paint when an explicit non-white MP color is passed
-      const isMainPaint = matName === 'Material.003' || matName === 'Material.010';
-      if (isMainPaint && livery.bodyHex && livery.bodyHex !== 0xf1f5f9 && !livery.isPlayer) {
-        mat.color.setHex(livery.bodyHex);
-        mat.roughness = 0.22;
-        mat.metalness = 0.35;
+        // Preserve crisp OEM look; separate paint clearcoat vs matte trim cleanly
+        const isMainPaint = matName === 'Material.003' || matName === 'Material.010';
+        if (isMainPaint) {
+          if (livery.bodyHex && livery.bodyHex !== 0xf1f5f9 && !livery.isPlayer) {
+            mat.color.setHex(livery.bodyHex);
+          }
+          mat.roughness = 0.2;
+          mat.metalness = 0.42;
+          mat.envMapIntensity = 1.35;
+          if (mat instanceof THREE.MeshPhysicalMaterial) {
+            mat.clearcoat = 1.0;
+            mat.clearcoatRoughness = 0.05;
+          }
+        }
+        if (matName === 'Material.009') {
+          mat.emissive.setHex(0xff1010);
+          mat.emissiveIntensity = 2.0;
+          brakeMats.push(mat);
+        }
+        if (matName === 'Material.005') {
+          mat.emissive.setHex(0xeaf6ff);
+          mat.emissiveIntensity = 1.6;
+        }
       }
-      if (matName === 'Material.009') {
-        mat.emissive.setHex(0xff1010);
-        mat.emissiveIntensity = 2.0;
-        brakeMats.push(mat);
-      }
-      if (matName === 'Material.005') {
-        mat.emissive.setHex(0xeaf6ff);
-        mat.emissiveIntensity = 1.6;
-      }
+      matCache.set(origMat, mat);
+      cached = mat;
     }
-    mesh.material = mat;
+    mesh.material = cached;
   });
 
   const tailLightMat = new THREE.MeshStandardMaterial({
@@ -671,17 +711,24 @@ export function buildCountachFromGltf(
   root.add(tailGlowMesh);
 
   let wheelAngle = 0;
+  let rearWheelAngle = 0;
   const updateEffects = (
     dt: number,
     speedMs: number,
     steer: number,
     braking: boolean,
     nitro: boolean,
-    time: number
+    time: number,
+    handbrake = false
   ) => {
     // Countach faces -Z directly (no 180° flip), so negative X rotation rolls forward along -Z
-    wheelAngle -= (speedMs / 0.358) * dt;
-    for (const w of wheels) w.rotation.x = wheelAngle;
+    const deltaAngle = (speedMs / 0.358) * dt;
+    wheelAngle -= deltaAngle;
+    if (!handbrake) rearWheelAngle -= deltaAngle;
+    for (const w of wheels) {
+      const isRear = w.name.includes('_RL') || w.name.includes('_RR');
+      w.rotation.x = isRear ? rearWheelAngle : wheelAngle;
+    }
     for (const h of frontWheelPivots) h.rotation.y = -steer * 0.32;
 
     const brakeInt = braking ? 5.6 : 1.9;
@@ -696,7 +743,7 @@ export function buildCountachFromGltf(
         if (!nitro) continue;
         const flicker = 0.84 + 0.40 * Math.sin(time * 64 + i * 2.1);
         const wide = 0.90 + 0.16 * Math.cos(time * 42 + i);
-        fg.scale.set(wide, wide, flicker * (0.95 + speedMs * 0.008));
+        fg.scale.set(wide, wide, flicker * (0.95 + Math.abs(speedMs) * 0.008));
       }
     }
   };
@@ -715,6 +762,7 @@ export function buildCountachFromGltf(
     flameMats,
     tailGlowMesh,
     tailGlowMat,
+    shadowMesh,
     lod1Root: null,
     lod2Root: null,
     activeLod: 'lod0',
@@ -811,6 +859,19 @@ export function buildPlaceholderCar(livery: CarLivery, textures: GameTextures): 
   tailGlowMesh.position.set(0, 0.03, 3.8);
   root.add(tailGlowMesh);
 
+  const shadowMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(3.0, 5.65),
+    new THREE.MeshBasicMaterial({
+      map: textures.carShadowMap,
+      transparent: true,
+      opacity: isGhost ? 0 : 0.72,
+      depthWrite: false,
+    })
+  );
+  shadowMesh.rotation.x = -Math.PI / 2;
+  shadowMesh.position.set(0, 0.018, 0.0);
+  if (!isGhost) root.add(shadowMesh);
+
   let wheelAngle = 0;
   const updateEffects = (dt: number, speedMs: number, steer: number, braking: boolean) => {
     wheelAngle += speedMs * dt * 2.85;
@@ -834,6 +895,7 @@ export function buildPlaceholderCar(livery: CarLivery, textures: GameTextures): 
     flameMats: [],
     tailGlowMesh,
     tailGlowMat,
+    shadowMesh,
     lod1Root: null,
     lod2Root: null,
     activeLod: 'lod2',

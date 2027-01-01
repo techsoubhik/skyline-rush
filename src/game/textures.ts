@@ -205,24 +205,25 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
       const edgeDist = Math.min(u, 1 - u);
       const shoulderDirt = Math.max(0, 1 - edgeDist / 0.09);
 
-      // Wet puddle mask (stronger in tire ruts)
-      const puddle = Math.max(0, Math.min(1, (puddleNoise + rut * 0.24 - 0.56) * 4.2));
+      // Soft wet puddle mask (stronger in tire ruts; broad transition avoids sharp plastic contour rings)
+      const puddle = Math.max(0, Math.min(1, (puddleNoise + rut * 0.16 - 0.50) * 1.65));
 
-      // Dark crushed basalt tarmac — smooth silky wet asphalt without harsh gravel sparkle noise
+      // Dark crushed basalt tarmac — smooth silky wet asphalt without harsh gravel sparkle or puddle step creases
       const h = macro * 0.48 + grain * 0.36 + fine * 0.06 - crack * 0.25;
-      aHeight[y * aSize + x] = puddle > 0.30 ? h * (1 - puddle * 0.90) + 0.5 * (puddle * 0.90) : h;
+      const puddleSmooth = puddle * puddle * (3 - 2 * puddle);
+      aHeight[y * aSize + x] = h * (1 - puddleSmooth * 0.55) + 0.5 * (puddleSmooth * 0.55);
 
-      let base = 15 + macro * 11 + grain * 8 + fine * 3 - rut * 6.0 - crack * 10;
-      base *= 1 - puddle * 0.38; // wet tarmac darkens naturally
+      let base = 22 + macro * 11 + grain * 8 + fine * 3 - rut * 4.5 - crack * 8;
+      base *= 1 - puddleSmooth * 0.20; // gentle darkening for damp lanes
       // Subtle brown-ochre road dust at kerb edges
-      const rCol = Math.max(6, Math.min(255, base + shoulderDirt * 14));
-      const gCol = Math.max(7, Math.min(255, base + 1 + shoulderDirt * 11));
-      const bCol = Math.max(9, Math.min(255, base + 4 + shoulderDirt * 6));
+      const rCol = Math.max(8, Math.min(255, base + shoulderDirt * 14));
+      const gCol = Math.max(9, Math.min(255, base + 1 + shoulderDirt * 11));
+      const bCol = Math.max(11, Math.min(255, base + 4 + shoulderDirt * 6));
 
-      // Roughness: silky wet puddles (0.16), damp ruts (0.28), dry aggregate (0.62-0.78)
-      let rough = 0.64 + (grain - 0.5) * 0.12 - rut * 0.20 + shoulderDirt * 0.14;
-      rough = rough * (1 - puddle) + 0.16 * puddle;
-      const rByte = Math.round(Math.max(0.15, Math.min(0.95, rough)) * 255);
+      // Roughness: natural damp asphalt (0.38), worn ruts (0.48), dry aggregate (0.68-0.82)
+      let rough = 0.70 + (grain - 0.5) * 0.10 - rut * 0.12 + shoulderDirt * 0.12;
+      rough = rough * (1 - puddleSmooth * 0.75) + 0.38 * (puddleSmooth * 0.75);
+      const rByte = Math.round(Math.max(0.32, Math.min(0.95, rough)) * 255);
 
       const idx = (y * aSize + x) * 4;
       aImg.data[idx] = rCol;
@@ -239,40 +240,52 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
   actx.putImageData(aImg, 0, 0);
   rctx.putImageData(rImg, 0, 0);
 
+  // Upscale 512px procedural basalt/puddle base to crisp 1024x1024 so lane markings stay razor-sharp
+  // right in front of the bumper with zero extra fBm CPU cost at startup!
+  const aHiSize = 1024;
+  const [aHiCanvas, aHiCtx] = createCanvas(aHiSize, aHiSize);
+  const [rHiCanvas, rHiCtx] = createCanvas(aHiSize, aHiSize);
+  aHiCtx.imageSmoothingEnabled = true;
+  aHiCtx.imageSmoothingQuality = 'high';
+  rHiCtx.imageSmoothingEnabled = true;
+  rHiCtx.imageSmoothingQuality = 'high';
+  aHiCtx.drawImage(aCanvas, 0, 0, aHiSize, aHiSize);
+  rHiCtx.drawImage(rCanvas, 0, 0, aHiSize, aHiSize);
+
   // Weathered crisp yellow edge & white shoulder + dashed lane dividers (with subtle tire scuff wear)
   const paintLine = (x: number, y: number, w: number, h: number, color: string) => {
-    actx.fillStyle = color;
-    actx.fillRect(x, y, w, h);
+    aHiCtx.fillStyle = color;
+    aHiCtx.fillRect(x, y, w, h);
     // Slightly higher roughness on reflective thermoplastic paint, chipped by tire noise
-    rctx.fillStyle = 'rgba(130, 130, 130, 0.72)';
-    rctx.fillRect(x, y, w, h);
+    rHiCtx.fillStyle = 'rgba(138, 138, 138, 0.72)';
+    rHiCtx.fillRect(x, y, w, h);
     // Micro tire wear specks on painted lines
-    for (let i = 0; i < Math.floor((w * h) / 42); i++) {
+    for (let i = 0; i < Math.floor((w * h) / 140); i++) {
       const px = x + rng() * w;
       const py = y + rng() * h;
-      actx.fillStyle = `rgba(18, 20, 24, ${0.08 + rng() * 0.22})`;
-      actx.fillRect(px, py, 1.5, 3 + rng() * 5);
+      aHiCtx.fillStyle = `rgba(22, 24, 28, ${0.06 + rng() * 0.16})`;
+      aHiCtx.fillRect(px, py, 2, 4 + rng() * 6);
     }
   };
-  paintLine(22, 0, 10, aSize, '#e8ae1e');
-  paintLine(aSize - 32, 0, 10, aSize, '#e8ae1e');
-  paintLine(38, 0, 6, aSize, '#dde4ee');
-  paintLine(aSize - 44, 0, 6, aSize, '#dde4ee');
-  for (let y = 0; y < aSize; y += 128) {
-    paintLine(171, y + 14, 12, 74, '#e6ecf5');
-    paintLine(329, y + 14, 12, 74, '#e6ecf5');
+  paintLine(44, 0, 20, aHiSize, '#f0b624');
+  paintLine(aHiSize - 64, 0, 20, aHiSize, '#f0b624');
+  paintLine(76, 0, 12, aHiSize, '#e6ecf4');
+  paintLine(aHiSize - 88, 0, 12, aHiSize, '#e6ecf4');
+  for (let y = 0; y < aHiSize; y += 256) {
+    paintLine(342, y + 28, 22, 148, '#edf2f8');
+    paintLine(660, y + 28, 22, 148, '#edf2f8');
   }
 
-  const asphaltMap = new THREE.CanvasTexture(aCanvas);
+  const asphaltMap = new THREE.CanvasTexture(aHiCanvas);
   asphaltMap.wrapS = THREE.RepeatWrapping;
   asphaltMap.wrapT = THREE.RepeatWrapping;
   asphaltMap.anisotropy = maxAniso;
   asphaltMap.colorSpace = THREE.SRGBColorSpace;
 
-  const asphaltNormal = heightToNormalTexture(aHeight, aSize, aSize, 2.8, true, true);
+  const asphaltNormal = heightToNormalTexture(aHeight, aSize, aSize, 1.45, true, true);
   asphaltNormal.anisotropy = maxAniso;
 
-  const asphaltRoughness = new THREE.CanvasTexture(rCanvas);
+  const asphaltRoughness = new THREE.CanvasTexture(rHiCanvas);
   asphaltRoughness.wrapS = THREE.RepeatWrapping;
   asphaltRoughness.wrapT = THREE.RepeatWrapping;
   asphaltRoughness.anisotropy = maxAniso;
@@ -365,9 +378,11 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
   concreteMap.anisotropy = maxAniso;
   concreteMap.colorSpace = THREE.SRGBColorSpace;
   const concreteNormal = heightToNormalTexture(cH, cSize, cSize, 3.0, true, true);
+  concreteNormal.anisotropy = maxAniso;
   const concreteRoughness = new THREE.CanvasTexture(crCanvas);
   concreteRoughness.wrapS = THREE.RepeatWrapping;
   concreteRoughness.wrapT = THREE.RepeatWrapping;
+  concreteRoughness.anisotropy = maxAniso;
 
   // ---------- 4. WEATHERED BRIDGE STEEL (rivets + rust edge wear + chipped paint) ----------
   const [bsCanvas, bsctx] = createCanvas(256, 256);
@@ -420,9 +435,11 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
   bridgeSteelMap.anisotropy = maxAniso;
   bridgeSteelMap.colorSpace = THREE.SRGBColorSpace;
   const bridgeSteelNormal = heightToNormalTexture(bsH, 256, 256, 3.8, true, true);
+  bridgeSteelNormal.anisotropy = maxAniso;
   const bridgeSteelRoughness = new THREE.CanvasTexture(bsrCanvas);
   bridgeSteelRoughness.wrapS = THREE.RepeatWrapping;
   bridgeSteelRoughness.wrapT = THREE.RepeatWrapping;
+  bridgeSteelRoughness.anisotropy = maxAniso;
 
   // ---------- 5. CARBON FIBER 2x2 TWILL WEAVE ----------
   const [cfCanvas, cfctx] = createCanvas(64, 64);
@@ -448,13 +465,16 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
   carbonMap.wrapS = THREE.RepeatWrapping;
   carbonMap.wrapT = THREE.RepeatWrapping;
   carbonMap.repeat.set(6, 6);
+  carbonMap.anisotropy = maxAniso;
   carbonMap.colorSpace = THREE.SRGBColorSpace;
   const carbonNormal = heightToNormalTexture(cfH, 64, 64, 2.2, true, true);
   carbonNormal.repeat.set(6, 6);
+  carbonNormal.anisotropy = maxAniso;
   const carbonRoughness = new THREE.CanvasTexture(cfrCanvas);
   carbonRoughness.wrapS = THREE.RepeatWrapping;
   carbonRoughness.wrapT = THREE.RepeatWrapping;
   carbonRoughness.repeat.set(6, 6);
+  carbonRoughness.anisotropy = maxAniso;
 
   // ---------- 6. ALPINE STRATIFIED ROCK & MOSS (photogrammetric mountain detail) ----------
   const [rkCanvas, rkctx] = createCanvas(256, 256);
@@ -492,13 +512,16 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
   rockMap.wrapS = THREE.RepeatWrapping;
   rockMap.wrapT = THREE.RepeatWrapping;
   rockMap.repeat.set(5, 3);
+  rockMap.anisotropy = maxAniso;
   rockMap.colorSpace = THREE.SRGBColorSpace;
   const rockNormal = heightToNormalTexture(rkH, 256, 256, 4.5, true, true);
   rockNormal.repeat.set(5, 3);
+  rockNormal.anisotropy = maxAniso;
   const rockRoughness = new THREE.CanvasTexture(rkrCanvas);
   rockRoughness.wrapS = THREE.RepeatWrapping;
   rockRoughness.wrapT = THREE.RepeatWrapping;
   rockRoughness.repeat.set(5, 3);
+  rockRoughness.anisotropy = maxAniso;
 
   // ---------- 7. SKYSCRAPER CURTAIN WALL + GLOWING WINDOWS EMISSIVE ----------
   const [bCanvas, bctx] = createCanvas(256, 512);
@@ -538,14 +561,17 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
   const buildingMap = new THREE.CanvasTexture(bCanvas);
   buildingMap.wrapS = THREE.RepeatWrapping;
   buildingMap.wrapT = THREE.RepeatWrapping;
+  buildingMap.anisotropy = maxAniso;
   buildingMap.colorSpace = THREE.SRGBColorSpace;
   const buildingEmissive = new THREE.CanvasTexture(beCanvas);
   buildingEmissive.wrapS = THREE.RepeatWrapping;
   buildingEmissive.wrapT = THREE.RepeatWrapping;
+  buildingEmissive.anisotropy = maxAniso;
   buildingEmissive.colorSpace = THREE.SRGBColorSpace;
   const buildingRoughness = new THREE.CanvasTexture(brCanvas);
   buildingRoughness.wrapS = THREE.RepeatWrapping;
   buildingRoughness.wrapT = THREE.RepeatWrapping;
+  buildingRoughness.anisotropy = maxAniso;
 
   // ---------- 8. CORRUGATED SHIPPING CONTAINER NORMAL & ROUGHNESS ----------
   const [ctRCanvas, ctRctx] = createCanvas(128, 128);
@@ -564,9 +590,11 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
     }
   }
   const containerNormal = heightToNormalTexture(ctH, 128, 128, 4.2, true, true);
+  containerNormal.anisotropy = maxAniso;
   const containerRoughness = new THREE.CanvasTexture(ctRCanvas);
   containerRoughness.wrapS = THREE.RepeatWrapping;
   containerRoughness.wrapT = THREE.RepeatWrapping;
+  containerRoughness.anisotropy = maxAniso;
 
   // ---------- 9. YELLOW CHEVRON SIGN (diffuse + reflective emissive) ----------
   function makeChevronPair(flip: boolean): { map: THREE.CanvasTexture; emissive: THREE.CanvasTexture } {
@@ -675,9 +703,11 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
   tunnelWallMap.anisotropy = maxAniso;
   tunnelWallMap.colorSpace = THREE.SRGBColorSpace;
   const tunnelWallNormal = heightToNormalTexture(tH, 512, 256, 3.6, true, false);
+  tunnelWallNormal.anisotropy = maxAniso;
   const tunnelWallRoughness = new THREE.CanvasTexture(trCanvas);
   tunnelWallRoughness.wrapS = THREE.RepeatWrapping;
   tunnelWallRoughness.wrapT = THREE.ClampToEdgeWrapping;
+  tunnelWallRoughness.anisotropy = maxAniso;
 
   // ---------- 12. TRUE HDRI GOLDEN-HOUR EQUIRECTANGULAR ENVIRONMENT (Float/HalfFloat DataTexture!) ----------
   // Sun direction matches track.ts: (0.08, 0.145, -0.986)
@@ -783,6 +813,7 @@ export function buildGameTextures(renderer: THREE.WebGLRenderer): GameTextures {
     }
   }
   const waterNormalMap = heightToNormalTexture(wH, wSize, wSize, 2.2, true, true);
+  waterNormalMap.anisotropy = maxAniso;
 
   // ---------- 14. SOFT EFFECTS (Tail glow, feathered contact shadow, anamorphic sun flare, volumetric smoke) ----------
   const [tgCanvas, tgctx] = createCanvas(256, 256);

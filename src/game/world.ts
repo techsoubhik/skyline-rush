@@ -384,6 +384,74 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
   waterReflector.position.set(100, -10, -1600);
   worldGroup.add(waterReflector);
 
+  // Lightweight single-pass ocean shader shown on Medium/Low quality when planar Reflector is disabled.
+  // Eliminates expensive PMREM + 16x normal taps across the ocean plane while giving rich coastal blue water
+  // and keeping bridges, cranes, mountains, and city clusters grounded in the bay.
+  const fallbackWaterMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uDeepColor: { value: new THREE.Color(0x051a2e) },
+      uShallowColor: { value: new THREE.Color(0x0d3b5c) },
+      uHorizonColor: { value: new THREE.Color(0x6e8599) },
+      uSunDir: { value: track.sunDir.clone() },
+      uSunColor: { value: new THREE.Color(0xffcf82) },
+      uFogColor: { value: new THREE.Color(0xc9b8a3) },
+      uFogDensity: { value: 0.00048 },
+      uTime: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vWorldPos;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uDeepColor;
+      uniform vec3 uShallowColor;
+      uniform vec3 uHorizonColor;
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+      uniform vec3 uFogColor;
+      uniform float uFogDensity;
+      uniform float uTime;
+      varying vec3 vWorldPos;
+      void main() {
+        vec3 viewDir = normalize(cameraPosition - vWorldPos);
+        float ndv = clamp(viewDir.y, 0.0, 1.0);
+        float fresnel = pow(1.0 - ndv, 3.0);
+
+        // Subtle procedural wave shimmer (zero texture fetches!)
+        float wave =
+          sin(vWorldPos.x * 0.045 + uTime * 1.1) * cos(vWorldPos.z * 0.038 - uTime * 0.85) * 0.5 +
+          sin(vWorldPos.x * 0.11 - vWorldPos.z * 0.09 + uTime * 1.6) * 0.25;
+        vec3 nrm = normalize(vec3(wave * 0.045, 1.0, wave * 0.035));
+
+        vec3 baseWater = mix(uDeepColor, uShallowColor, 0.35 + wave * 0.18);
+        vec3 col = mix(baseWater, uHorizonColor, fresnel * 0.52);
+
+        // Golden sunset specular path on bay water
+        vec3 halfVec = normalize(uSunDir + viewDir);
+        float specTight = pow(max(0.0, dot(nrm, halfVec)), 90.0) * 1.8;
+        float specBroad = pow(max(0.0, dot(nrm, halfVec)), 12.0) * 0.22;
+        col += uSunColor * (specTight + specBroad);
+
+        // Gentle atmospheric distance blend (clamped below 0.72 so ocean stays visibly blue toward horizon)
+        float dist = length(cameraPosition - vWorldPos);
+        float fogFactor = clamp(1.0 - exp(-uFogDensity * uFogDensity * dist * dist), 0.0, 0.72);
+        col = mix(col, uFogColor, fogFactor);
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+    side: THREE.FrontSide,
+    fog: false,
+  });
+  const fallbackWater = new THREE.Mesh(new THREE.PlaneGeometry(5200, 5600), fallbackWaterMat);
+  fallbackWater.rotation.x = -Math.PI / 2;
+  fallbackWater.position.set(100, -10.05, -1600);
+  fallbackWater.visible = false;
+  worldGroup.add(fallbackWater);
+
   // ---------- 2. PHOTOREALISTIC WET REFLECTIVE ROAD, KERBS, DECK & W-BEAM GUARDRAILS ----------
   const roadMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -1216,7 +1284,7 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     worldGroup.add(box);
   }
 
-  // Skeletal lattice-boom harbour cranes (strictly >= 70m clear of road)
+  // Skeletal lattice-boom harbour cranes (strictly >= 70m clear of road, grounded on concrete pier plinths)
   for (const s of [160, 290]) {
     const f = track.getFrameAt(s);
     const cx = f.pos.x - 105;
@@ -1224,6 +1292,9 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     if (minDistToTrack(cx, cz) < 70) continue;
     const crane = new THREE.Group();
     crane.position.set(cx, -10, cz);
+    const plinth = new THREE.Mesh(new THREE.BoxGeometry(10, 6, 10), concreteMat);
+    plinth.position.set(0, -1, 0);
+    crane.add(plinth);
 
     // 4-chord lattice mast
     for (const dx of [-1.2, 1.2]) {
@@ -1395,17 +1466,17 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
   });
   worldGroup.add(trunkInst, lowInst, midInst, topInst);
 
-  // ---------- 9. SKYSCRAPER CITY SKYLINE (far in background, zero overlap with track OR mountains!) ----------
+  // ---------- 9. SKYSCRAPER CITY SKYLINE (far in background, grounded on concrete seawall plinths) ----------
   const cityMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.buildingMap,
     emissive: 0xffffff,
     emissiveMap: textures.buildingEmissive,
-    emissiveIntensity: 1.55,
+    emissiveIntensity: 0.42,
     roughnessMap: textures.buildingRoughness,
-    roughness: 0.9,
-    metalness: 0.55,
-    envMapIntensity: 1.0,
+    roughness: 0.85,
+    metalness: 0.48,
+    envMapIntensity: 0.85,
   });
   const cityLocations = [
     { x: 460, z: -720 },
@@ -1414,6 +1485,7 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
     { x: 430, z: -2580 },
   ];
   for (const cluster of cityLocations) {
+    let placedAny = false;
     for (let i = 0; i < 10; i++) {
       const w = 18 + rand() * 26;
       const h = 48 + rand() * 98;
@@ -1427,22 +1499,28 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
       if (placedMountains.some((m) => Math.hypot(bx - m.x, bz - m.z) < m.maxR + footR)) continue;
 
       const bldg = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), cityMat);
-      bldg.position.set(bx, h * 0.45 - 10, bz);
+      bldg.position.set(bx, h * 0.5 - 10.5, bz);
       worldGroup.add(bldg);
+      placedAny = true;
 
       // Stepped architectural crown / mechanical penthouse
       const crown = new THREE.Mesh(new THREE.BoxGeometry(w * 0.62, 6 + rand() * 8, d * 0.62), darkSteelMat);
-      crown.position.set(bx, h * 0.95 - 7, bz);
+      crown.position.set(bx, h - 7.5, bz);
       worldGroup.add(crown);
 
       if (h > 105) {
         const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.55, 22, 6), steelMat);
-        spire.position.set(bx, h * 0.95 + 6, bz);
+        spire.position.set(bx, h + 5.5, bz);
         worldGroup.add(spire);
         const topBeacon = new THREE.Mesh(new THREE.SphereGeometry(0.85, 8, 6), beacons);
-        topBeacon.position.set(bx, h * 0.95 + 17, bz);
+        topBeacon.position.set(bx, h + 16.5, bz);
         worldGroup.add(topBeacon);
       }
+    }
+    if (placedAny) {
+      const island = new THREE.Mesh(new THREE.BoxGeometry(205, 18, 205), concreteMat);
+      island.position.set(cluster.x, -17.5, cluster.z);
+      worldGroup.add(island);
     }
   }
 
@@ -1514,11 +1592,13 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
   const setTunnelMix = (mix: number) => {
     // Rich dark wet tarmac inside tunnel reflecting neon instead of daylight sky!
     roadMat.envMapIntensity = 0.28 * (1 - mix) + 0.08 * mix;
-    waterUniforms.uFogDensity.value = 0.00072 + mix * 0.002;
+    waterUniforms.uFogDensity.value = 0.00048 + mix * 0.0021;
+    fallbackWaterMat.uniforms.uFogDensity.value = 0.00048 + mix * 0.0021;
   };
 
   const setReflectorVisible = (visible: boolean) => {
     waterReflector.visible = visible;
+    fallbackWater.visible = !visible;
   };
 
   const flagTmpQ = new THREE.Quaternion();
@@ -1527,6 +1607,9 @@ export function buildWorld(scene: THREE.Scene, track: Track, textures: GameTextu
   const update = (time: number, dt: number, camPos: THREE.Vector3) => {
     sunFlare.position.copy(camPos).addScaledVector(track.sunDir, 1200);
     waterUniforms.uTime.value = time;
+    if (fallbackWater.visible) {
+      fallbackWaterMat.uniforms.uTime.value = time;
+    }
 
     // Pulse red aviation warning beacons smoothly
     beacons.emissiveIntensity = 1.6 + Math.pow(Math.sin(time * 2.8) * 0.5 + 0.5, 4.0) * 5.2;

@@ -176,6 +176,10 @@ export class CameraController {
     const leanTarget = reducedMotion ? 0 : clamp(-snap.aLat * 0.0022, -cc.cornerLeanRad, cc.cornerLeanRad);
     this.smoothedLean = lerp(this.smoothedLean, leanTarget, clamp(dt * 5.5, 0, 1));
 
+    // Track slope elevation follow so downhill drops and crests keep the apex ahead cleanly framed
+    const slopeLookY = clamp(this.trackTan.y * 16, -2.8, 3.2);
+    const maxCamLat = 7.45; // safely inside tunnel shell & guardrail envelope
+
     if (cc.view === 'hood') {
       this.targetPos
         .copy(this.carPos)
@@ -184,7 +188,7 @@ export class CameraController {
       this.targetLook
         .copy(this.carPos)
         .addScaledVector(this.carFwd, 36)
-        .addScaledVector(this.trackUp, 0.92);
+        .addScaledVector(this.trackUp, 0.92 + slopeLookY * 0.65);
     } else if (cc.view === 'bumper') {
       this.targetPos
         .copy(this.carPos)
@@ -193,17 +197,17 @@ export class CameraController {
       this.targetLook
         .copy(this.carPos)
         .addScaledVector(this.carFwd, 34)
-        .addScaledVector(this.trackUp, 0.56);
+        .addScaledVector(this.trackUp, 0.56 + slopeLookY * 0.65);
     } else if (cc.view === 'far') {
       const dist = (isPortrait ? 10.2 : 8.6) + speedNorm * 0.9 + this.smoothedKick;
       this.targetPos.set(
         this.carPos.x - pivotFwdX * dist - pivotRgtX * (snap.localVx * 0.045),
-        this.carPos.y + (isPortrait ? 4.05 : 3.55),
+        this.carPos.y + (isPortrait ? 4.05 : 3.55) - slopeLookY * 0.18,
         this.carPos.z - pivotFwdZ * dist - pivotRgtZ * (snap.localVx * 0.045)
       );
       this.targetLook.set(
         this.carPos.x + pivotFwdX * 22 + this.trackTan.x * 4,
-        this.carPos.y + 0.72,
+        this.carPos.y + 0.72 + slopeLookY * 0.55,
         this.carPos.z + pivotFwdZ * 22 + this.trackTan.z * 4
       );
     } else {
@@ -212,14 +216,26 @@ export class CameraController {
       const height = isPortrait ? 2.75 : 2.38;
       this.targetPos.set(
         this.carPos.x - pivotFwdX * dist - pivotRgtX * (snap.localVx * 0.035),
-        this.carPos.y + height,
+        this.carPos.y + height - slopeLookY * 0.15,
         this.carPos.z - pivotFwdZ * dist - pivotRgtZ * (snap.localVx * 0.035)
       );
       this.targetLook.set(
         this.carPos.x + pivotFwdX * 20 + this.trackTan.x * 3,
-        this.carPos.y + (isPortrait ? 0.68 : 1.02),
+        this.carPos.y + (isPortrait ? 0.68 : 1.02) + slopeLookY * 0.55,
         this.carPos.z + pivotFwdZ * 20 + this.trackTan.z * 3
       );
+    }
+
+    // Prevent chase/far camera from swinging outside guardrails or clipping tunnel walls on wall scrapes
+    if (cc.view === 'chase' || cc.view === 'far') {
+      const offX = this.targetPos.x - this.trackPos.x;
+      const offZ = this.targetPos.z - this.trackPos.z;
+      const camLat = offX * this.trackRight.x + offZ * this.trackRight.z;
+      if (Math.abs(camLat) > maxCamLat) {
+        const pushBack = camLat - Math.sign(camLat) * maxCamLat;
+        this.targetPos.x -= this.trackRight.x * pushBack;
+        this.targetPos.z -= this.trackRight.z * pushBack;
+      }
     }
 
     const follow = cc.view === 'hood' || cc.view === 'bumper' ? 32 : cc.followStiffness;
@@ -229,14 +245,18 @@ export class CameraController {
 
     this.camera.position.copy(this.camPos);
 
-    // Speed-based micro-shake ONLY (zero extra bump shake on gravel/dirt!)
+    // Speed-based micro-shake ONLY (zero extra bump shake on gravel/dirt!), applied along camera-local axes
     if (!reducedMotion) {
       this.shakeTime += dt * (24 + speedNorm * 28);
-      const speedShakeMag = Math.pow(clamp(speedNorm - 0.35, 0, 1), 1.8) * cc.speedShake * 0.14;
-      const totalShake = this.shakeAmp * 0.34 + speedShakeMag;
+      const speedShakeMag = Math.pow(clamp(speedNorm - 0.35, 0, 1), 1.8) * cc.speedShake * 0.12;
+      const wallDamp = snap.scraping ? 0.45 : 1.0;
+      const totalShake = (this.shakeAmp * 0.28 + speedShakeMag) * wallDamp;
       if (totalShake > 0.002) {
-        this.camera.position.x += Math.sin(this.shakeTime * 1.13) * totalShake;
-        this.camera.position.y += Math.cos(this.shakeTime * 1.47) * totalShake * 0.7;
+        const sx = Math.sin(this.shakeTime * 1.13) * totalShake;
+        const sy = Math.cos(this.shakeTime * 1.47) * totalShake * 0.7;
+        this.camera.position.x += this.carRight.x * sx;
+        this.camera.position.z += this.carRight.z * sx;
+        this.camera.position.y += sy;
       }
       this.shakeAmp = Math.max(0, this.shakeAmp - dt * 2.0);
     }
