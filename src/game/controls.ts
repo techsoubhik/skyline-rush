@@ -313,9 +313,21 @@ export class ControlsManager {
       targetSteer = btnDir * clamp(ctrlCfg.sensitivity, 0.5, 1.5);
     }
 
-    // Smooth analogue ramping: quicker centering when released so car snaps straight!
-    const rampRate = Math.abs(targetSteer) < Math.abs(this.lastButtonSteer) ? 16 : 9.5;
-    this.lastButtonSteer += (clamp(targetSteer, -1, 1) - this.lastButtonSteer) * clamp(dt * rampRate, 0, 1);
+    // Smooth analogue steering ramp driven by config:
+    // ~0.25 s to reach full lock when steering away from centre, fast return to centre on release.
+    const clampedTarget = clamp(targetSteer, -1, 1);
+    const sameSide =
+      Math.abs(this.lastButtonSteer) < 1e-4 ||
+      Math.sign(clampedTarget) === Math.sign(this.lastButtonSteer);
+    const movingAway = sameSide && Math.abs(clampedTarget) > Math.abs(this.lastButtonSteer);
+    const rampSec = movingAway ? Math.max(0.05, ctrlCfg.steerRampUpSec) : Math.max(0.03, ctrlCfg.steerReturnSec);
+    const maxDelta = dt / rampSec;
+    const diff = clampedTarget - this.lastButtonSteer;
+    if (Math.abs(diff) <= maxDelta) {
+      this.lastButtonSteer = clampedTarget;
+    } else {
+      this.lastButtonSteer += Math.sign(diff) * maxDelta;
+    }
     this.input.steer = this.lastButtonSteer;
 
     // 2. Throttle / Brake / Handbrake / Nitro (supports auto-accel OR manual Gas pedal)

@@ -177,7 +177,7 @@ const BEST_GHOST_KEY = 'skyline_rush_best_ghost_v1';
 const QUALITY_KEY = 'skyline_rush_quality_v1';
 const DIFFICULTY_KEY = 'skyline_rush_difficulty_v1';
 const VIBRATION_KEY = 'skyline_rush_vibration_v1';
-const TUNING_KEY = 'skyline_rush_tuning_v1';
+const TUNING_KEY = 'skyline_rush_tuning_v2';
 
 export class GameEngine {
   private fxCanvas: HTMLCanvasElement;

@@ -212,6 +212,8 @@ export interface VehicleTuningConfig {
     maxLockHighSpeedDeg: number;
     /** Speed (m/s) where high-speed lock limit is fully blended in. */
     highSpeedRefMs: number;
+    /** Exponent shaping speed-lock falloff (< 1 drops lock faster at 80–150 km/h). */
+    speedLockCurve: number;
     /** How fast the steering ramps INTO a corner (1/s). */
     turnInRate: number;
     /** How fast the steering returns/counter-steers (1/s). Asymmetric for instant catches! */
@@ -230,7 +232,7 @@ export interface VehicleTuningConfig {
 
     /**
      * Hidden Forza-style front grip multiplier that prevents understeer ploughing.
-     * Stronger on touch/tilt input so mobile play stays razor responsive.
+     * Keep balanced with `tyre.rearGripScale` so normal steering never oversteers!
      */
     frontGripBoostBase: number;
     frontGripBoostTouchBonus: number;
@@ -246,7 +248,11 @@ export interface VehicleTuningConfig {
     /** Max yaw rate (rad/s) allowed before soft damping kicks in. */
     stabilityMaxYawRate: number;
 
-    /** Drift sweet-spot window (deg). Inside this window with throttle, slides hold effortlessly. */
+    /** Hard brake level (while turning) required to initiate a drift without handbrake. */
+    driftBrakeThreshold: number;
+    /** Rate at which rear grip smoothly recovers after releasing handbrake (1/s). */
+    driftRecoveryRate: number;
+    /** Drift sweet-spot window (deg). Inside this window during a drift, slides hold effortlessly. */
     driftWindowMinDeg: number;
     driftWindowMaxDeg: number;
     /** Extra lateral hold + gentle forward push inside the drift window so speed loss stays tiny. */
@@ -271,6 +277,10 @@ export interface VehicleTuningConfig {
     steeringMode: SteeringMode;
     sensitivity: number;
     deadZone: number;
+    /** Time (s) for steering input to ramp gradually from 0 to full lock when held (~0.25 s). */
+    steerRampUpSec: number;
+    /** Time (s) for steering input to return quickly back to centre on release. */
+    steerReturnSec: number;
     vibrationEnabled: boolean;
     /** Haptic cooldown (ms) so multi-frame collisions don't stutter. */
     collisionHapticCooldownMs: number;
@@ -445,24 +455,24 @@ function makeBaseConfig(): VehicleTuningConfig {
       landingSoftness: 0.65,
     },
     tyre: {
-      baseGrip: 1.28,
-      frontGripScale: 1.08,
-      rearGripScale: 0.96,
+      baseGrip: 1.38,
+      frontGripScale: 1.02,
+      rearGripScale: 1.24, // Strong rear grip so steering + throttle alone never starts a drift!
       loadSensitivity: 0.8,
       nominalWheelLoad: 3600,
-      peakSlipDeg: 8.5,
+      peakSlipDeg: 9.0,
       peakSlipLoadShiftDeg: 2.2,
       peakSlipRatio: 0.14,
-      shapeLat: 1.32,
+      shapeLat: 1.28,
       shapeLong: 1.4,
-      minPostPeakRatio: 0.72,
-      relaxationLength: 0.32,
+      minPostPeakRatio: 0.76,
+      relaxationLength: 0.30,
       lowSpeedDamp: 6.0,
       rollingResistance: 0.015,
     },
     drivetrain: {
       driveType: 'AWD',
-      awdFrontSplit: 0.26, // Rear-biased AWD feels pure Forza Horizon!
+      awdFrontSplit: 0.34, // Balanced AWD puts power down cleanly without kicking the tail out!
       peakTorque: 690,
       torqueCurve: [0.58, 0.78, 0.95, 1.0, 0.86],
       idleRpm: 1050,
@@ -485,7 +495,7 @@ function makeBaseConfig(): VehicleTuningConfig {
       maxBrakeTorque: 18500,
       brakeFrontBias: 0.64,
       handbrakeRearLockSlip: 0.88,
-      handbrakeYawKick: 4600,
+      handbrakeYawKick: 5400,
     },
     aero: {
       airDensity: 1.225,
@@ -494,12 +504,13 @@ function makeBaseConfig(): VehicleTuningConfig {
       downforceFrontBias: 0.43,
     },
     steering: {
-      maxLockLowSpeedDeg: 35,
-      maxLockHighSpeedDeg: 13.5,
-      highSpeedRefMs: 78,
-      turnInRate: 5.2,
-      counterSteerRate: 13.5,
-      counterSteerExtraDeg: 14,
+      maxLockLowSpeedDeg: 32,
+      maxLockHighSpeedDeg: 5.5,
+      highSpeedRefMs: 62,
+      speedLockCurve: 0.42, // Brings lock down cleanly around 100 km/h (~11°) and ~5.5° at top speed
+      turnInRate: 6.5,
+      counterSteerRate: 14.5,
+      counterSteerExtraDeg: 18,
     },
     assists: {
       steeringAssist: true,
@@ -508,23 +519,25 @@ function makeBaseConfig(): VehicleTuningConfig {
       autoGearbox: true,
       autoAccel: true,
 
-      frontGripBoostBase: 1.22,
-      frontGripBoostTouchBonus: 0.14,
-      frontSlipCapDeg: 11.5,
+      frontGripBoostBase: 1.04,
+      frontGripBoostTouchBonus: 0.03,
+      frontSlipCapDeg: 10.5,
 
-      autoCounterSteer: 0.72,
-      stabilitySlipThresholdDeg: 44,
-      stabilityStrength: 8200,
-      stabilityMaxYawRate: 2.35,
+      autoCounterSteer: 0.82,
+      stabilitySlipThresholdDeg: 40,
+      stabilityStrength: 9500,
+      stabilityMaxYawRate: 2.25,
 
+      driftBrakeThreshold: 0.55,
+      driftRecoveryRate: 2.8,
       driftWindowMinDeg: 14,
       driftWindowMaxDeg: 50,
       driftHoldAssist: 0.72,
       driftThrottleSteer: 0.65,
       driftSpeedKeep: 0.68,
 
-      tcStrength: 0.55,
-      gearHoldSlipDeg: 11.5,
+      tcStrength: 0.62,
+      gearHoldSlipDeg: 13.0,
       wallBounce: 0.34,
       wallSlideKeep: 0.91,
       airControl: 1.1,
@@ -533,6 +546,8 @@ function makeBaseConfig(): VehicleTuningConfig {
       steeringMode: 'buttons',
       sensitivity: 1.0,
       deadZone: 0.08,
+      steerRampUpSec: 0.25,
+      steerReturnSec: 0.08,
       vibrationEnabled: true,
       collisionHapticCooldownMs: 320,
       kerbHapticCooldownMs: 110,
@@ -567,9 +582,9 @@ export function createPresetConfig(preset: HandlingPresetId): VehicleTuningConfi
   cfg.preset = preset;
 
   if (preset === 'arcade') {
-    cfg.tyre.baseGrip = 1.48;
-    cfg.tyre.frontGripScale = 1.15;
-    cfg.tyre.rearGripScale = 0.92;
+    cfg.tyre.baseGrip = 1.58;
+    cfg.tyre.frontGripScale = 1.06;
+    cfg.tyre.rearGripScale = 1.32;
     cfg.tyre.peakSlipDeg = 10.5;
     cfg.tyre.shapeLat = 1.18;
     cfg.tyre.minPostPeakRatio = 0.84;
@@ -580,39 +595,42 @@ export function createPresetConfig(preset: HandlingPresetId): VehicleTuningConfi
     cfg.suspension.springRateFront = 52000;
     cfg.suspension.springRateRear = 49000;
 
-    cfg.steering.maxLockLowSpeedDeg = 38;
-    cfg.steering.maxLockHighSpeedDeg = 17;
-    cfg.steering.turnInRate = 7.0;
-    cfg.steering.counterSteerRate = 16.5;
+    cfg.steering.maxLockLowSpeedDeg = 34;
+    cfg.steering.maxLockHighSpeedDeg = 6.2;
+    cfg.steering.speedLockCurve = 0.45;
+    cfg.steering.turnInRate = 8.0;
+    cfg.steering.counterSteerRate = 17.5;
 
     cfg.assists.steeringAssist = true;
     cfg.assists.stabilityAssist = true;
     cfg.assists.tractionControl = true;
-    cfg.assists.frontGripBoostBase = 1.38;
+    cfg.assists.frontGripBoostBase = 1.08;
+    cfg.assists.frontGripBoostTouchBonus = 0.04;
     cfg.assists.frontSlipCapDeg = 9.5;
-    cfg.assists.autoCounterSteer = 0.88;
-    cfg.assists.stabilitySlipThresholdDeg = 38;
-    cfg.assists.stabilityStrength = 12500;
-    cfg.assists.driftHoldAssist = 0.92;
-    cfg.assists.driftSpeedKeep = 0.86;
+    cfg.assists.autoCounterSteer = 0.90;
+    cfg.assists.stabilitySlipThresholdDeg = 34;
+    cfg.assists.stabilityStrength = 13500;
+    cfg.assists.driftHoldAssist = 0.88;
+    cfg.assists.driftSpeedKeep = 0.84;
     cfg.assists.wallSlideKeep = 0.95;
   } else if (preset === 'simulation') {
-    cfg.tyre.baseGrip = 1.12;
+    cfg.tyre.baseGrip = 1.18;
     cfg.tyre.frontGripScale = 1.0;
-    cfg.tyre.rearGripScale = 1.0;
-    cfg.tyre.peakSlipDeg = 7.2;
-    cfg.tyre.shapeLat = 1.56;
-    cfg.tyre.minPostPeakRatio = 0.56;
-    cfg.tyre.relaxationLength = 0.42;
+    cfg.tyre.rearGripScale = 1.08;
+    cfg.tyre.peakSlipDeg = 7.4;
+    cfg.tyre.shapeLat = 1.50;
+    cfg.tyre.minPostPeakRatio = 0.60;
+    cfg.tyre.relaxationLength = 0.38;
 
     cfg.drivetrain.driveType = 'RWD';
     cfg.drivetrain.awdFrontSplit = 0.0;
 
-    cfg.steering.maxLockLowSpeedDeg = 33;
-    cfg.steering.maxLockHighSpeedDeg = 11.5;
-    cfg.steering.turnInRate = 4.2;
-    cfg.steering.counterSteerRate = 8.0;
-    cfg.steering.counterSteerExtraDeg = 6;
+    cfg.steering.maxLockLowSpeedDeg = 30;
+    cfg.steering.maxLockHighSpeedDeg = 5.0;
+    cfg.steering.speedLockCurve = 0.40;
+    cfg.steering.turnInRate = 5.0;
+    cfg.steering.counterSteerRate = 9.5;
+    cfg.steering.counterSteerExtraDeg = 8;
 
     cfg.assists.steeringAssist = false;
     cfg.assists.stabilityAssist = false;
@@ -620,10 +638,10 @@ export function createPresetConfig(preset: HandlingPresetId): VehicleTuningConfi
     cfg.assists.frontGripBoostBase = 1.0;
     cfg.assists.frontGripBoostTouchBonus = 0.0;
     cfg.assists.frontSlipCapDeg = 28;
-    cfg.assists.autoCounterSteer = 0.1;
-    cfg.assists.stabilitySlipThresholdDeg = 60;
-    cfg.assists.stabilityStrength = 2200;
-    cfg.assists.driftHoldAssist = 0.12;
+    cfg.assists.autoCounterSteer = 0.15;
+    cfg.assists.stabilitySlipThresholdDeg = 58;
+    cfg.assists.stabilityStrength = 2600;
+    cfg.assists.driftHoldAssist = 0.18;
     cfg.assists.driftSpeedKeep = 0.15;
     cfg.assists.tcStrength = 0.25;
     cfg.assists.wallBounce = 0.42;

@@ -344,7 +344,9 @@ export class VehicleSim {
   private wallHitCooldown = 0;
   private lastFrameScrape = false;
 
-  // Drift tracking (keeps Skyline Rush drift combo & N2O reward fun!)
+  // Drift tracking (explicitly triggered ONLY by handbrake or hard braking while turning)
+  private driftModeActive = false;
+  private driftRecovery = 0; // 1 = full drift dip, decays smoothly to 0 as rear grip recovers
   public driftDuration = 0;
   public driftCombo = 0;
   public driftComboGrace = 0;
@@ -439,6 +441,8 @@ export class VehicleSim {
     this.lastFrameScrape = false;
     this.accumulator = 0;
 
+    this.driftModeActive = false;
+    this.driftRecovery = 0;
     this.driftDuration = 0;
     this.driftCombo = 0;
     this.driftComboGrace = 0;
@@ -680,8 +684,9 @@ export class VehicleSim {
       this.nitroCharge = Math.min(1, this.nitroCharge + dt * 0.045);
     }
 
-    // 3. Asymmetric steering assist + speed-sensitive lock + auto counter-steer
-    const speedBlend = clamp(speedMs / Math.max(1, st.highSpeedRefMs), 0, 1);
+    // 3. Asymmetric steering assist + speed-sensitive lock + explicit drift entry/recovery
+    const speedFrac = clamp(speedMs / Math.max(1, st.highSpeedRefMs), 0, 1);
+    const speedBlend = Math.pow(speedFrac, Math.max(0.15, st.speedLockCurve));
     let maxLockDeg = lerp(st.maxLockLowSpeedDeg, st.maxLockHighSpeedDeg, speedBlend);
 
     // Check whether steering input opposes the current lateral slide (counter-steering!)
@@ -690,15 +695,9 @@ export class VehicleSim {
     const isCounterSteerInput =
       (slidingRight && input.steer > 0.05) || (slidingLeft && input.steer < -0.05);
 
-    if (as.steeringAssist) {
-      if (isCounterSteerInput) {
-        // Much wider lock when catching a slide!
-        maxLockDeg += st.counterSteerExtraDeg * clamp(absBodySlipDeg / 35, 0, 1);
-      } else {
-        // Gently curb turn-in lock at high speed so car feels planted and crisp
-        const gripLimitScale = lerp(1.0, 0.86, speedBlend);
-        maxLockDeg *= gripLimitScale;
-      }
+    if (as.steeringAssist && isCounterSteerInput && (this.driftModeActive || absBodySlipDeg > 8)) {
+      // Much wider lock when catching an active slide!
+      maxLockDeg += st.counterSteerExtraDeg * clamp(absBodySlipDeg / 35, 0, 1);
     }
 
     const steerRate = isCounterSteerInput || Math.abs(input.steer) < Math.abs(this.smoothedSteer)
@@ -706,15 +705,33 @@ export class VehicleSim {
       : st.turnInRate;
     this.smoothedSteer = lerp(this.smoothedSteer, clamp(input.steer, -1, 1), clamp(dt * steerRate, 0, 1));
 
-    // Automatic counter-steer steers front wheels toward the slide direction
-    // (When vLat > 0 — car moving right / tail out left — front wheels steer RIGHT (+steer))
-    let targetAutoCS = 0;
-    if (as.steeringAssist && speedMs > 9 && absBodySlipDeg > 3.5) {
-      const slipNormCS = clamp((Math.abs(bodySlipDeg) - 3.5) / 28, 0, 1);
-      const slideSign = vLat >= 0 ? 1 : -1;
-      targetAutoCS = slideSign * slipNormCS * as.autoCounterSteer * 0.78;
+    // Drift ONLY starts with handbrake OR hard braking while turning — NEVER from steering + throttle alone!
+    const hardBrakeTurn =
+      brakeIn >= as.driftBrakeThreshold && Math.abs(this.smoothedSteer) > 0.35 && speedMs > 10;
+    const driftRequested = hbIn > 0.2 || hardBrakeTurn;
+    if (driftRequested && speedMs > 8) {
+      this.driftModeActive = true;
+      this.driftRecovery = Math.max(this.driftRecovery, hbIn > 0.2 ? hbIn : 0.75);
+    } else {
+      // Smoothly recover full rear grip after handbrake / hard brake is released
+      this.driftRecovery = Math.max(0, this.driftRecovery - dt * as.driftRecoveryRate);
+      if (this.driftRecovery <= 0.01 && absBodySlipDeg < 6.0) {
+        this.driftModeActive = false;
+      }
     }
-    this.autoCounterSteer = lerp(this.autoCounterSteer, targetAutoCS, clamp(dt * 12, 0, 1));
+
+    // Automatic counter-steer steers front wheels toward the slide direction
+    // (Stronger during drift recovery after releasing handbrake so car straightens smoothly!)
+    let targetAutoCS = 0;
+    const recoveringFromDrift = !driftRequested && this.driftModeActive;
+    if (as.steeringAssist && speedMs > 9 && absBodySlipDeg > (recoveringFromDrift ? 1.8 : 4.5)) {
+      const thresh = recoveringFromDrift ? 1.8 : 4.5;
+      const slipNormCS = clamp((absBodySlipDeg - thresh) / 24, 0, 1);
+      const slideSign = vLat >= 0 ? 1 : -1;
+      const recovBoost = recoveringFromDrift ? 1.18 : 1.0;
+      targetAutoCS = slideSign * slipNormCS * as.autoCounterSteer * 0.85 * recovBoost;
+    }
+    this.autoCounterSteer = lerp(this.autoCounterSteer, targetAutoCS, clamp(dt * 14, 0, 1));
 
     // Blend player steer with auto counter-steer (player always stays in command!)
     const combinedSteerNorm = clamp(this.smoothedSteer + this.autoCounterSteer, -1.25, 1.25);
@@ -982,11 +999,12 @@ export class VehicleSim {
     let rearSlipMax = 0;
 
     // Is the car inside the Forza drift sweet-spot window?
+    // ONLY active when drift was initiated via handbrake or hard braking while turning!
     const inDriftWindow =
+      this.driftModeActive &&
       speedMs > 12 &&
       absBodySlipDeg >= as.driftWindowMinDeg &&
-      absBodySlipDeg <= as.driftWindowMaxDeg &&
-      (throttleIn > 0.15 || hbIn > 0.2);
+      absBodySlipDeg <= as.driftWindowMaxDeg;
 
     const refLoad = ty.nominalWheelLoad;
     const basePeakRad = (ty.peakSlipDeg * Math.PI) / 180;
@@ -1050,13 +1068,13 @@ export class VehicleSim {
       if (isFront && surf.understeerBias > 0) {
         axleGripMult *= 1 - surf.understeerBias * 0.45;
       }
-      // Subtle rear grip dip on handbrake so the rear breaks away instantaneously
-      if (!isFront && hbIn > 0.15) {
-        axleGripMult *= lerp(1.0, 0.48, hbIn);
+      // Smooth rear grip dip on handbrake / hard-brake-turn drift, recovering cleanly once released!
+      if (!isFront && this.driftRecovery > 0.01) {
+        axleGripMult *= lerp(1.0, 0.46, this.driftRecovery);
       }
       // Inside drift window, keep rear tyres smoothly predictable so throttle controls angle
       if (!isFront && inDriftWindow) {
-        axleGripMult *= lerp(1.0, 0.82 + (1 - throttleIn) * 0.22, as.driftHoldAssist * 0.65);
+        axleGripMult *= lerp(1.0, 0.86 + (1 - throttleIn) * 0.14, as.driftHoldAssist * 0.55);
       }
 
       const maxGripF = ty.baseGrip * axleGripMult * surf.grip * refLoad * Math.pow(normLoad, ty.loadSensitivity);
@@ -1156,41 +1174,44 @@ export class VehicleSim {
       sumFz -= dragForce * (vLong * invSpd);
     }
 
-    // Handbrake yaw kick: starts a dramatic drift at speed and pivots sharply at low speed!
-    if (hbIn > 0.15 && Math.abs(this.smoothedSteer) > 0.08 && speedMs > 3.5) {
+    // Handbrake (or hard brake while turning) yaw kick initiates a drift intentionally!
+    if ((hbIn > 0.15 || hardBrakeTurn) && Math.abs(this.smoothedSteer) > 0.08 && speedMs > 3.5) {
       const kickScale = speedMs < 18 ? 1.35 : 1.0;
-      sumYawTorque += -Math.sign(this.smoothedSteer) * dr.handbrakeYawKick * hbIn * kickScale;
+      const kickAmt = hbIn > 0.15 ? hbIn : 0.65;
+      sumYawTorque += -Math.sign(this.smoothedSteer) * dr.handbrakeYawKick * kickAmt * kickScale;
     }
 
-    // Throttle-steered drift feel inside the 14°–50° sweet-spot window
+    // Throttle-steered drift feel inside the 14°–50° sweet-spot window (only in active drift mode)
     if (inDriftWindow) {
       // More throttle widens drift angle; lifting off gently tightens & straightens the car
-      const slideSign = vLat >= 0 ? -1 : 1; // positive yaw torque pushes tail LEFT (vLat > 0)
+      const slideSign = vLat >= 0 ? 1 : -1; // yaw torque that widens the current slide
       const angleFactor = 1 - Math.abs(absBodySlipDeg - 30) / 28;
-      sumYawTorque += slideSign * (throttleIn - 0.38) * as.driftThrottleSteer * 3200 * clamp(angleFactor, 0.25, 1);
+      sumYawTorque += slideSign * (throttleIn - 0.42) * as.driftThrottleSteer * 2800 * clamp(angleFactor, 0.25, 1);
 
-      // Keep speed loss low while gracefully holding a drift (so Horizon-style drifting feels electric!)
+      // Keep speed loss low while gracefully holding a drift
       if (throttleIn > 0.2) {
         sumFz += as.driftSpeedKeep * 2800 * throttleIn;
       }
     }
 
-    // Stability Assist: gently corrects excessive yaw rate / slip past the drift limit (~44°)
+    // Stability Assist: gently corrects excessive yaw rate / slip and smoothly recovers after handbrake release!
     if (as.stabilityAssist && speedMs > 6 && !isAirborne) {
-      const excessSlipDeg = absBodySlipDeg - as.stabilitySlipThresholdDeg;
+      const recoveryActive = !driftRequested && this.driftModeActive;
+      const effThreshDeg = recoveryActive ? 10 : as.stabilitySlipThresholdDeg;
+      const excessSlipDeg = absBodySlipDeg - effThreshDeg;
       if (excessSlipDeg > 0) {
         const slipDir = vLat >= 0 ? -1 : 1; // torque to align heading with velocity vector
-        const corrTorque = slipDir * (excessSlipDeg * Math.PI / 180) * as.stabilityStrength * 1.8;
-        sumYawTorque += corrTorque;
+        const recovGain = recoveryActive ? 1.25 : 1.8;
+        sumYawTorque += slipDir * (excessSlipDeg * Math.PI / 180) * as.stabilityStrength * recovGain;
       }
       // Smooth yaw-rate ceiling keeps quick flicks catchable without ever killing drifts
       if (Math.abs(this.yawRate) > as.stabilityMaxYawRate) {
         const overYaw = this.yawRate - Math.sign(this.yawRate) * as.stabilityMaxYawRate;
         sumYawTorque -= overYaw * as.stabilityStrength * 1.2;
       }
-      // Mild self-centering when player releases steering and isn't actively holding handbrake
-      if (Math.abs(input.steer) < 0.05 && hbIn < 0.1 && absBodySlipDeg > 4) {
-        sumYawTorque -= Math.sign(this.yawRate) * Math.min(Math.abs(this.yawRate), 1.2) * as.stabilityStrength * 0.42;
+      // Self-centering damping when player releases steering and isn't actively holding handbrake
+      if (Math.abs(input.steer) < 0.05 && !driftRequested && absBodySlipDeg > 2.5) {
+        sumYawTorque -= Math.sign(this.yawRate) * Math.min(Math.abs(this.yawRate), 1.4) * as.stabilityStrength * 0.55;
       }
     }
 
@@ -1238,9 +1259,10 @@ export class VehicleSim {
     const nextRoll = clamp(this.curr.bodyRoll + this.rollVel * dt, -0.12, 0.12);
     const nextHeave = clamp(this.curr.bodyHeave + this.heaveVel * dt, -0.18, 0.12);
 
-    // 13. Drift combo & N2O rewards (preserves Skyline Rush's exciting arcade loop!)
-    const isDrifting = speedMs > 14 && (absBodySlipDeg > 11 || hbIn > 0.25 || rearSlipMax > 0.92);
-    const driftIntensity = clamp((absBodySlipDeg - 7) / 34, 0, 1);
+    // 13. Drift combo & N2O rewards (only while genuinely drifting!)
+    const isDrifting =
+      speedMs > 12 && (this.driftModeActive && (hbIn > 0.2 || absBodySlipDeg > 9.5));
+    const driftIntensity = isDrifting ? clamp((absBodySlipDeg - 7) / 34, 0, 1) : 0;
     if (isDrifting) {
       this.driftDuration += dt;
       this.driftComboGrace = 0.95;
