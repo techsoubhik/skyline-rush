@@ -179,6 +179,7 @@ export interface NetworkCallbacks {
   onConnectionChange: (connected: boolean) => void;
   onRematch: () => void;
   onRoomClosed: () => void;
+  onRoomError?: (message: string) => void;
 }
 
 interface BufferedState {
@@ -274,28 +275,54 @@ export function savePlayerColor(hex: string): void {
   }
 }
 
-function readFirebaseConfig() {
-  const env = import.meta.env;
-  const apiKey = env.VITE_FIREBASE_API_KEY;
-  const authDomain = env.VITE_FIREBASE_AUTH_DOMAIN;
-  const databaseURL = env.VITE_FIREBASE_DATABASE_URL;
-  const projectId = env.VITE_FIREBASE_PROJECT_ID;
-  const storageBucket = env.VITE_FIREBASE_STORAGE_BUCKET;
-  const messagingSenderId = env.VITE_FIREBASE_MESSAGING_SENDER_ID;
-  const appId = env.VITE_FIREBASE_APP_ID;
-
-  if (!apiKey || !databaseURL || !projectId || !appId) {
-    return null;
-  }
+function getRawFirebaseEnv() {
   return {
-    apiKey,
-    authDomain: authDomain || `${projectId}.firebaseapp.com`,
-    databaseURL,
-    projectId,
-    storageBucket: storageBucket || '',
-    messagingSenderId: messagingSenderId || '',
-    appId,
+    apiKey: (import.meta.env.VITE_FIREBASE_API_KEY ?? '').trim(),
+    authDomain: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN ?? '').trim(),
+    databaseURL: (import.meta.env.VITE_FIREBASE_DATABASE_URL ?? '').trim().replace(/\/+$/, ''),
+    projectId: (import.meta.env.VITE_FIREBASE_PROJECT_ID ?? '').trim(),
+    storageBucket: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ?? '').trim(),
+    messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ?? '').trim(),
+    appId: (import.meta.env.VITE_FIREBASE_APP_ID ?? '').trim(),
   };
+}
+
+/** Returns exact list of missing or malformed required Firebase Vite env vars. */
+export function getMissingFirebaseEnvKeys(): string[] {
+  const raw = getRawFirebaseEnv();
+  const missing: string[] = [];
+  if (!raw.apiKey) missing.push('VITE_FIREBASE_API_KEY');
+  if (!raw.databaseURL) {
+    missing.push('VITE_FIREBASE_DATABASE_URL');
+  } else if (!/^https?:\/\/.+/.test(raw.databaseURL)) {
+    missing.push('VITE_FIREBASE_DATABASE_URL (must start with https://)');
+  }
+  if (!raw.projectId) missing.push('VITE_FIREBASE_PROJECT_ID');
+  if (!raw.appId) missing.push('VITE_FIREBASE_APP_ID');
+  return missing;
+}
+
+function readFirebaseConfig() {
+  const missing = getMissingFirebaseEnvKeys();
+  if (missing.length > 0) return null;
+  const raw = getRawFirebaseEnv();
+  return {
+    apiKey: raw.apiKey,
+    authDomain: raw.authDomain || `${raw.projectId}.firebaseapp.com`,
+    databaseURL: raw.databaseURL,
+    projectId: raw.projectId,
+    storageBucket: raw.storageBucket,
+    messagingSenderId: raw.messagingSenderId,
+    appId: raw.appId,
+  };
+}
+
+function formatRtdbError(err: unknown, fallback: string): string {
+  const msg = err instanceof Error ? err.message : fallback;
+  if (/PERMISSION_DENIED/i.test(msg)) {
+    return 'Database permission denied. Publish database.rules.json in Firebase Realtime Database → Rules.';
+  }
+  return msg;
 }
 
 /**
@@ -413,18 +440,19 @@ export class NetworkManager {
   }
 
   private async ensureAuth(): Promise<void> {
+    const missing = getMissingFirebaseEnvKeys();
     const cfg = readFirebaseConfig();
-    if (!cfg) {
+    if (!cfg || missing.length > 0) {
       throw new NetworkError(
         'not_configured',
-        'Firebase keys missing. Add VITE_FIREBASE_* values in .env.local (see FIREBASE_SETUP.md).'
+        `Firebase config missing: ${missing.join(', ')}. Add them in .env.local or Vercel Environment Variables and redeploy.`
       );
     }
 
     if (!this.app) {
       this.app = initializeApp(cfg);
       this.auth = getAuth(this.app);
-      this.db = getDatabase(this.app);
+      this.db = getDatabase(this.app, cfg.databaseURL);
 
       // Server clock offset & connection state listeners (attached once)
       this.globalUnsubs.push(
@@ -439,6 +467,10 @@ export class NetworkManager {
         onValue(ref(this.db, '.info/connected'), (snap) => {
           const isConn = snap.val() === true;
           this.connected = isConn;
+          // Re-arm onDisconnect presence automatically after transient cellular reconnects
+          if (isConn && this.db && this.roomCode && this.uid) {
+            void onDisconnect(ref(this.db, `rooms/${this.roomCode}/players/${this.uid}`)).remove();
+          }
           this.callbacks.onConnectionChange(isConn);
           if (this.roomCode && this.roomMeta) {
             this.emitRoomSnapshot();
@@ -448,12 +480,21 @@ export class NetworkManager {
     }
 
     if (this.uid) return;
+    if (this.auth?.currentUser?.uid) {
+      this.uid = this.auth.currentUser.uid;
+      return;
+    }
     try {
       const cred = await signInAnonymously(this.auth!);
       this.uid = cred.user.uid;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Anonymous sign-in failed';
-      throw new NetworkError('auth_failed', `Sign-in failed: ${msg}`);
+      throw new NetworkError(
+        'auth_failed',
+        /operation-not-allowed|admin-restricted/i.test(msg)
+          ? 'Anonymous Sign-In is disabled. Enable it in Firebase Console → Authentication → Sign-in method.'
+          : `Sign-in failed: ${msg}`
+      );
     }
   }
 
@@ -473,10 +514,14 @@ export class NetworkManager {
 
     // Pick an unused 5-char room code
     let code = generateRoomCode();
-    for (let attempt = 0; attempt < 6; attempt++) {
-      const existing = await get(ref(db, `rooms/${code}/meta`));
-      if (!existing.exists()) break;
-      code = generateRoomCode();
+    try {
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const existing = await get(ref(db, `rooms/${code}/meta`));
+        if (!existing.exists()) break;
+        code = generateRoomCode();
+      }
+    } catch (err) {
+      throw new NetworkError('network_error', formatRtdbError(err, 'Could not check room availability'));
     }
 
     const now = this.getServerNow();
@@ -515,8 +560,7 @@ export class NetworkManager {
         },
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not create room';
-      throw new NetworkError('network_error', msg);
+      throw new NetworkError('network_error', formatRtdbError(err, 'Could not create room'));
     }
 
     this.roomCode = code;
@@ -537,7 +581,12 @@ export class NetworkManager {
     await this.leaveRoom();
     const db = this.db!;
 
-    const roomSnap = await get(ref(db, `rooms/${code}`));
+    let roomSnap;
+    try {
+      roomSnap = await get(ref(db, `rooms/${code}`));
+    } catch (err) {
+      throw new NetworkError('network_error', formatRtdbError(err, 'Could not read room'));
+    }
     if (!roomSnap.exists()) {
       throw new NetworkError('room_not_found', `Room "${code}" was not found.`);
     }
@@ -569,21 +618,25 @@ export class NetworkManager {
     savePlayerColor(carColor);
     const now = this.getServerNow();
 
-    await set(ref(db, `rooms/${code}/players/${this.uid}`), {
-      name: cleanName,
-      color: carColor,
-      ready: false,
-      joinedAt: now,
-      lastSeen: now,
-      slot,
-      progress: {
-        lap: 1,
-        cp: 0,
-        s: 0,
-        finished: false,
-        finishTimeMs: 0,
-      },
-    });
+    try {
+      await set(ref(db, `rooms/${code}/players/${this.uid}`), {
+        name: cleanName,
+        color: carColor,
+        ready: false,
+        joinedAt: now,
+        lastSeen: now,
+        slot,
+        progress: {
+          lap: 1,
+          cp: 0,
+          s: 0,
+          finished: false,
+          finishTimeMs: 0,
+        },
+      });
+    } catch (err) {
+      throw new NetworkError('network_error', formatRtdbError(err, 'Could not join room'));
+    }
 
     this.roomCode = code;
     this.roomMeta = meta;
@@ -633,11 +686,9 @@ export class NetworkManager {
           return;
         }
         const nextMeta = snap.val() as RoomMeta;
-        const rematchChanged =
-          nextMeta.rematchToken > 0 &&
-          this.lastRematchToken > 0 &&
-          nextMeta.rematchToken !== this.lastRematchToken;
-        this.lastRematchToken = nextMeta.rematchToken || 0;
+        const nextToken = nextMeta.rematchToken || 0;
+        const rematchChanged = nextToken > 0 && nextToken !== this.lastRematchToken;
+        this.lastRematchToken = nextToken;
         this.roomMeta = nextMeta;
 
         if (rematchChanged) {
@@ -646,6 +697,9 @@ export class NetworkManager {
           this.callbacks.onRematch();
         }
         this.emitRoomSnapshot();
+      },
+      (err) => {
+        this.callbacks.onRoomError?.(formatRtdbError(err, 'Room listener error'));
       })
     );
 
@@ -835,7 +889,7 @@ export class NetworkManager {
     await update(ref(this.db, `rooms/${this.roomCode}/meta`), {
       status: 'lobby',
       startAt: 0,
-      rematchToken: Date.now(),
+      rematchToken: serverTimestamp(),
     });
   }
 

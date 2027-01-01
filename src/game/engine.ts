@@ -512,6 +512,10 @@ export class GameEngine {
         this.lobby.showScreen('home');
         this.hud.showAlert('ROOM CLOSED', 'orange', 1.6);
       },
+      onRoomError: (msg) => {
+        this.lobby.showRoomError(msg);
+        this.hud.showAlert('NETWORK ERROR', 'orange', 1.8);
+      },
     });
 
     this.lobby = new LobbyUI(uiRoot, this.network.isConfigured, {
