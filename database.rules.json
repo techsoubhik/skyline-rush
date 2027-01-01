@@ -1,0 +1,83 @@
+{
+  "rules": {
+    "rooms": {
+      "$code": {
+        ".read": "auth != null",
+        ".write": "auth != null && ( (!data.exists() && newData.child('meta/hostId').val() == auth.uid) || (data.child('meta/hostId').val() == auth.uid && !newData.exists()) )",
+        ".validate": "$code.matches(/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{5}$/)",
+        "meta": {
+          ".read": "auth != null",
+          ".write": "auth != null && ( (!data.exists() && newData.child('hostId').val() == auth.uid) || (data.child('hostId').val() == auth.uid) || (data.parent().child('players').hasChild(auth.uid) && !data.parent().child('players').hasChild(data.child('hostId').val())) )",
+          "hostId": {
+            ".validate": "newData.isString() && ( !data.exists() ? newData.val() == auth.uid : (data.val() == auth.uid || !data.parent().parent().child('players').hasChild(data.val())) )"
+          },
+          "maxPlayers": {
+            ".validate": "newData.isNumber() && newData.val() >= 2 && newData.val() <= 4"
+          },
+          "trackId": {
+            ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 32"
+          },
+          "totalLaps": {
+            ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 5"
+          },
+          "status": {
+            ".validate": "newData.val() == 'lobby' || newData.val() == 'countdown' || newData.val() == 'racing' || newData.val() == 'finished'"
+          },
+          "startAt": {
+            ".validate": "newData.isNumber()"
+          },
+          "createdAt": {
+            ".validate": "newData.isNumber()"
+          },
+          "rematchToken": {
+            ".validate": "newData.isNumber()"
+          }
+        },
+        "players": {
+          ".read": "auth != null",
+          "$uid": {
+            ".write": "auth != null && auth.uid == $uid",
+            "name": {
+              ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 16"
+            },
+            "color": {
+              ".validate": "newData.isString() && newData.val().matches(/^#[0-9a-fA-F]{6}$/)"
+            },
+            "ready": {
+              ".validate": "newData.isBoolean()"
+            },
+            "joinedAt": {
+              ".validate": "newData.isNumber()"
+            },
+            "lastSeen": {
+              ".validate": "newData.isNumber()"
+            },
+            "slot": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 3"
+            },
+            "state": {
+              ".validate": "newData.hasChildren(['x','y','z','h','spd','str','drf','brk','t'])"
+            },
+            "progress": {
+              "lap": {
+                ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 6"
+              },
+              "cp": {
+                ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 10"
+              },
+              "s": {
+                ".validate": "newData.isNumber()"
+              },
+              "finished": {
+                ".validate": "newData.isBoolean()"
+              },
+              "finishTimeMs": {
+                ".validate": "newData.isNumber() && newData.val() >= 0"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

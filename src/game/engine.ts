@@ -5,7 +5,8 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { SoundEngine, type EngineAudioFrame } from './audio';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { SoundEngine, type EngineAudioFrame, type RemoteCarAudioSlot } from './audio';
 import { CameraController } from './camera';
 import { buildCarFromGltf, buildPlaceholderCar, loadCarAsset, type CarLivery, type CarVisual } from './car';
 import {
@@ -17,13 +18,21 @@ import {
   type VehicleTuningConfig,
 } from './config';
 import { ControlsManager } from './controls';
-import { GameHud, type Difficulty, type GraphicsQuality } from './hud';
+import { GameHud, type Difficulty, type GraphicsQuality, type StandingEntry } from './hud';
+import { LobbyUI } from './lobby';
+import {
+  NETWORK_CONFIG,
+  NetworkManager,
+  sanitizeRoomCode,
+  type RoomSnapshot,
+  type SampledRemoteState,
+} from './network';
 import { buildGameTextures, type GameTextures } from './textures';
 import { RAIL_LIMIT, TUNNEL_END_S, TUNNEL_START_S, Track } from './track';
 import { VehicleSim } from './vehicle';
 import { buildWorld, type WorldHandles } from './world';
 
-type GameMode = 'menu' | 'countdown' | 'racing' | 'paused' | 'finished';
+type GameMode = 'menu' | 'lobby' | 'countdown' | 'racing' | 'paused' | 'finished';
 
 interface GhostSample {
   t: number;
@@ -198,6 +207,39 @@ export class GameEngine {
   private camCtrl: CameraController;
   private audio: SoundEngine;
   private hud: GameHud;
+  private network: NetworkManager;
+  private lobby: LobbyUI;
+
+  // Multiplayer runtime state (leaves single-player physics completely untouched)
+  private carGltf: GLTF | null = null;
+  private maxAniso = 8;
+  private isMultiplayer = false;
+  private mpRoomSnap: RoomSnapshot | null = null;
+  private mpCurrentLap = 1;
+  private mpTotalLaps = 1;
+  private mpStartAtServerMs = 0;
+  private mpCountdownActive = false;
+  private mpProgressSendTimer = 0;
+  private mpStandingsTimer = 0;
+  private mpRemoteVisuals = new Map<string, { visual: CarVisual; tagEl: HTMLElement; colorHex: number }>();
+  private mpRemoteSample: SampledRemoteState = {
+    x: 0,
+    y: 0,
+    z: 0,
+    h: 0,
+    speedMs: 0,
+    steerRad: 0,
+    drifting: false,
+    braking: false,
+    disconnected: false,
+    valid: false,
+  };
+  private mpAudioSlots: RemoteCarAudioSlot[] = [
+    { active: false, distance: 999, speedMs: 0, drifting: false, braking: false },
+    { active: false, distance: 999, speedMs: 0, drifting: false, braking: false },
+    { active: false, distance: 999, speedMs: 0, drifting: false, braking: false },
+  ];
+  private tmpProjVec = new THREE.Vector3();
 
   private hemiLight: THREE.HemisphereLight;
   private sunLight: THREE.DirectionalLight;
@@ -425,6 +467,9 @@ export class GameEngine {
       this.config,
       {
         onStartRace: () => this.startCountdown(),
+        onOpenMultiplayer: () => this.openMultiplayer(),
+        onRematch: () => void this.network.triggerRematch(),
+        onLeaveMultiplayer: () => void this.leaveMultiplayerToMenu(),
         onToggleCamera: () => this.cycleCamera(),
         onToggleSound: () => this.toggleSound(),
         onToggleVibration: () => this.toggleVibration(),
@@ -440,8 +485,8 @@ export class GameEngine {
         onShiftDown: () => this.vehicle.shiftDown(),
         onPause: () => this.togglePause(),
         onResume: () => this.resumeRace(),
-        onRestart: () => this.startCountdown(),
-        onQuitToMenu: () => this.returnToMenu(),
+        onRestart: () => (this.isMultiplayer ? void this.leaveMultiplayerToMenu() : this.startCountdown()),
+        onQuitToMenu: () => (this.isMultiplayer ? void this.leaveMultiplayerToMenu() : this.returnToMenu()),
         onFirstGesture: () => this.audio.unlock(),
       }
     );
@@ -451,6 +496,50 @@ export class GameEngine {
     this.hud.setQuality(this.quality);
     this.hud.setDifficulty(this.difficulty);
     this.hud.setCameraLabel(this.camCtrl.getLabel());
+
+    // Multiplayer network + decoupled lobby UI
+    this.network = new NetworkManager({
+      onRoomUpdate: (snap) => this.handleRoomUpdate(snap),
+      onConnectionChange: (conn) => {
+        this.lobby.setConnected(conn);
+        if (this.isMultiplayer) this.hud.setReconnecting(!conn);
+      },
+      onRematch: () => this.handleRematchReturnToLobby(),
+      onRoomClosed: () => {
+        this.clearRemoteVisuals();
+        this.isMultiplayer = false;
+        this.mpRoomSnap = null;
+        this.lobby.showScreen('home');
+        this.hud.showAlert('ROOM CLOSED', 'orange', 1.6);
+      },
+    });
+
+    this.lobby = new LobbyUI(uiRoot, this.network.isConfigured, {
+      onBackToMenu: () => this.returnToMenu(),
+      onCreateRoom: async (maxPlayers, trackId, name, color) => {
+        const snap = await this.network.createRoom(maxPlayers, trackId, name, color);
+        this.isMultiplayer = true;
+        this.mpRoomSnap = snap;
+        this.lobby.renderRoom(snap);
+        this.lobby.showScreen('room');
+      },
+      onJoinRoom: async (code, name, color) => {
+        const snap = await this.network.joinRoom(code, name, color);
+        this.isMultiplayer = true;
+        this.mpRoomSnap = snap;
+        this.lobby.renderRoom(snap);
+        this.lobby.showScreen('room');
+      },
+      onToggleReady: async (ready) => {
+        await this.network.setReady(ready);
+      },
+      onStartRace: async () => {
+        await this.network.startRace();
+      },
+      onLeaveRoom: async () => {
+        await this.leaveMultiplayerToMenu();
+      },
+    });
 
     // Pre-allocate radial speed lines (subtle edge streaks)
     for (let i = 0; i < 42; i++) {
@@ -468,12 +557,13 @@ export class GameEngine {
     this.applyQuality(this.quality);
     this.resetGridPositions();
 
-    const maxAniso = Math.min(16, this.renderer.capabilities.getMaxAnisotropy());
+    this.maxAniso = Math.min(16, this.renderer.capabilities.getMaxAnisotropy());
     loadCarAsset()
       .then((gltf) => {
+        this.carGltf = gltf;
         for (const r of this.racers) {
           this.scene.remove(r.visual.root);
-          r.visual = buildCarFromGltf(gltf, r.livery, this.textures, maxAniso);
+          r.visual = buildCarFromGltf(gltf, r.livery, this.textures, this.maxAniso);
           this.scene.add(r.visual.root);
           this.placeRacerMesh(r);
         }
@@ -482,7 +572,7 @@ export class GameEngine {
           gltf,
           { bodyHex: 0x24f0ff, isGhost: true, lod: 'lod2' },
           this.textures,
-          maxAniso
+          this.maxAniso
         );
         this.ghostVisual.root.visible = false;
         this.scene.add(this.ghostVisual.root);
@@ -493,10 +583,20 @@ export class GameEngine {
 
     window.addEventListener('resize', () => this.resize());
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden && this.mode === 'racing') {
+      if (document.hidden && this.mode === 'racing' && !this.isMultiplayer) {
         this.togglePause();
       }
     });
+
+    // Support direct room invite links (?room=ABCDE)
+    const roomParam = new URLSearchParams(window.location.search).get('room');
+    if (roomParam) {
+      const clean = sanitizeRoomCode(roomParam);
+      if (clean.length === NETWORK_CONFIG.roomCodeLength) {
+        this.openMultiplayer();
+        this.lobby.prefillRoomCodeAndOpen(clean);
+      }
+    }
 
     this.resize();
     this.lastFrameMs = performance.now();
@@ -1039,8 +1139,249 @@ export class GameEngine {
     this.fxCanvas.height = Math.floor(h * fxRatio);
   }
 
+  private openMultiplayer(): void {
+    this.audio.unlock();
+    this.isMultiplayer = false;
+    this.silenceAudio();
+    this.mode = 'lobby';
+    this.hud.setMode('lobby');
+    this.hud.setMultiplayerHudVisible(false);
+    this.lobby.showScreen('home');
+  }
+
+  private async leaveMultiplayerToMenu(): Promise<void> {
+    await this.network.leaveRoom();
+    this.clearRemoteVisuals();
+    this.isMultiplayer = false;
+    this.mpRoomSnap = null;
+    this.mpCountdownActive = false;
+    this.lobby.showScreen('hidden');
+    this.hud.setMultiplayerHudVisible(false);
+    this.hud.hideMultiplayerFinish();
+    this.returnToMenu();
+  }
+
+  private handleRoomUpdate(snap: RoomSnapshot): void {
+    this.mpRoomSnap = snap;
+    if (this.mode === 'lobby') {
+      this.lobby.renderRoom(snap);
+    }
+
+    if (snap.meta.status === 'countdown' && !this.mpCountdownActive && (this.mode === 'lobby' || this.mode === 'finished')) {
+      this.startMultiplayerCountdown(snap);
+    } else if (this.isMultiplayer && (this.mode === 'countdown' || this.mode === 'racing' || this.mode === 'finished')) {
+      this.syncRemoteVisuals(snap);
+      if (this.mode === 'finished') {
+        const standings = this.computeMultiplayerStandings();
+        this.hud.showMultiplayerFinish(standings, snap.isHost);
+      }
+    }
+  }
+
+  private startMultiplayerCountdown(snap: RoomSnapshot): void {
+    this.audio.unlock();
+    this.isMultiplayer = true;
+    this.mpCountdownActive = true;
+    this.mpTotalLaps = Math.max(1, snap.meta.totalLaps);
+    this.mpCurrentLap = 1;
+    this.mpStartAtServerMs = snap.meta.startAt;
+    this.mpProgressSendTimer = 0;
+    this.mpStandingsTimer = 0;
+
+    // Position local car on assigned grid slot (0..3) and hide AI/ghost racers
+    const me = snap.players.find((p) => p.uid === snap.localUid);
+    const slot = me?.slot ?? 0;
+    const gridCoords = [
+      { s: 36, x: -3.5 },
+      { s: 25, x: 3.4 },
+      { s: 14, x: 0.0 },
+      { s: 6, x: -3.6 },
+    ];
+    const mySlot = gridCoords[slot % gridCoords.length];
+
+    this.resetGridPositions();
+    this.player.s = mySlot.s;
+    this.player.x = mySlot.x;
+    this.vehicle.reset(mySlot.s, mySlot.x);
+    this.placeRacerMesh(this.player);
+    this.camCtrl.snapBehind(this.track, this.vehicle.render);
+
+    // Hide single-player AI & ghost cars
+    for (const r of this.racers) {
+      if (!r.isPlayer) r.visual.root.visible = false;
+    }
+    if (this.ghostVisual) this.ghostVisual.root.visible = false;
+
+    this.syncRemoteVisuals(snap);
+    this.lobby.showScreen('hidden');
+    this.hud.hideMultiplayerFinish();
+    this.hud.setMultiplayerHudVisible(true, snap.players.length, 1, this.mpTotalLaps);
+    this.hud.setReconnecting(!snap.connected);
+    this.mode = 'countdown';
+    this.lastCountdownStep = -1;
+    this.hud.setMode('countdown');
+  }
+
+  private handleRematchReturnToLobby(): void {
+    if (!this.isMultiplayer) return;
+    this.mpCountdownActive = false;
+    this.clearRemoteVisuals();
+    this.silenceAudio();
+    this.hud.hideMultiplayerFinish();
+    this.hud.setMultiplayerHudVisible(false);
+    this.mode = 'lobby';
+    this.hud.setMode('lobby');
+    if (this.mpRoomSnap) this.lobby.renderRoom(this.mpRoomSnap);
+    this.lobby.showScreen('room');
+  }
+
+  private syncRemoteVisuals(snap: RoomSnapshot): void {
+    const alive = new Set<string>();
+    for (const p of snap.players) {
+      if (p.uid === snap.localUid) continue;
+      alive.add(p.uid);
+      if (!this.mpRemoteVisuals.has(p.uid)) {
+        const livery: CarLivery = { bodyHex: p.colorHex, accentHex: p.colorHex, lod: 'lod1' };
+        const visual = this.carGltf
+          ? buildCarFromGltf(this.carGltf, livery, this.textures, this.maxAniso)
+          : buildPlaceholderCar(livery, this.textures);
+        this.scene.add(visual.root);
+
+        const tagEl = document.createElement('div');
+        tagEl.className = 'mp-car-tag';
+        tagEl.textContent = p.name;
+        tagEl.style.borderBottomColor = p.color;
+        tagEl.style.borderBottomWidth = '2px';
+        this.hud.mpNameTagsLayer.appendChild(tagEl);
+
+        this.mpRemoteVisuals.set(p.uid, { visual, tagEl, colorHex: p.colorHex });
+      }
+    }
+
+    for (const [uid, entry] of Array.from(this.mpRemoteVisuals.entries())) {
+      if (!alive.has(uid)) {
+        this.scene.remove(entry.visual.root);
+        entry.tagEl.remove();
+        this.mpRemoteVisuals.delete(uid);
+      }
+    }
+  }
+
+  private clearRemoteVisuals(): void {
+    for (const entry of this.mpRemoteVisuals.values()) {
+      this.scene.remove(entry.visual.root);
+      entry.tagEl.remove();
+    }
+    this.mpRemoteVisuals.clear();
+    this.audio.silenceRemoteCars();
+  }
+
+  private updateRemoteCarsAndAudio(dt: number): void {
+    const snap = this.mpRoomSnap;
+    if (!snap) return;
+    const pPos = this.player.visual.root.position;
+    const halfW = window.innerWidth * 0.5;
+    const halfH = window.innerHeight * 0.5;
+
+    let audioIdx = 0;
+    for (const slot of this.mpAudioSlots) {
+      slot.active = false;
+      slot.distance = 999;
+    }
+
+    for (const p of snap.players) {
+      if (p.uid === snap.localUid) continue;
+      const entry = this.mpRemoteVisuals.get(p.uid);
+      if (!entry) continue;
+
+      const rs = this.network.sampleRemoteCar(p.uid, this.mpRemoteSample);
+      if (!rs.valid) {
+        entry.visual.root.visible = false;
+        entry.tagEl.style.display = 'none';
+        continue;
+      }
+
+      entry.visual.root.visible = true;
+      entry.visual.root.position.set(rs.x, rs.y, rs.z);
+      entry.visual.root.rotation.set(0, rs.h, 0);
+
+      const dist = pPos.distanceTo(entry.visual.root.position);
+      entry.visual.setLod(dist > 85 ? 'lod2' : 'lod1');
+      entry.visual.updateEffects(
+        dt,
+        rs.speedMs,
+        THREE.MathUtils.clamp(rs.steerRad / 0.3, -1.2, 1.2),
+        rs.braking,
+        false,
+        this.globalTime
+      );
+
+      // Update projected floating player name tag (zero allocations)
+      this.tmpProjVec.set(rs.x, rs.y + 2.15, rs.z).project(this.camera);
+      if (this.tmpProjVec.z < 1 && this.tmpProjVec.z > -1 && dist < 130) {
+        const sx = (this.tmpProjVec.x * halfW) + halfW;
+        const sy = (-this.tmpProjVec.y * halfH) + halfH;
+        entry.tagEl.style.display = 'block';
+        entry.tagEl.style.transform = `translate(-50%, -100%) translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
+        entry.tagEl.classList.toggle('is-dc', rs.disconnected);
+        entry.tagEl.textContent = rs.disconnected ? `${p.name} (DC)` : p.name;
+      } else {
+        entry.tagEl.style.display = 'none';
+      }
+
+      if (audioIdx < this.mpAudioSlots.length) {
+        const a = this.mpAudioSlots[audioIdx++];
+        a.active = !rs.disconnected && this.mode === 'racing';
+        a.distance = dist;
+        a.speedMs = rs.speedMs;
+        a.drifting = rs.drifting;
+        a.braking = rs.braking;
+      }
+    }
+
+    this.audio.updateRemoteCars(this.mpAudioSlots, NETWORK_CONFIG.maxRemoteAudioDistance);
+  }
+
+  private computeMultiplayerStandings(): StandingEntry[] {
+    const snap = this.mpRoomSnap;
+    if (!snap) return [];
+
+    const entries: (StandingEntry & { sortScore: number })[] = snap.players.map((p) => {
+      const isLocal = p.uid === snap.localUid;
+      const lap = isLocal ? this.mpCurrentLap : p.progress.lap;
+      const sVal = isLocal ? this.player.s : p.progress.s;
+      const finished = isLocal ? this.player.finished : p.progress.finished;
+      const finishTimeMs = isLocal ? this.player.finishTime * 1000 : p.progress.finishTimeMs;
+      const sortScore = finished
+        ? 1_000_000_000 - finishTimeMs
+        : (p.disconnected ? -1_000_000 : 0) + (lap - 1) * this.track.finishS + sVal;
+
+      return {
+        uid: p.uid,
+        name: p.name,
+        color: p.color,
+        rank: 1,
+        lap,
+        finished,
+        finishTimeMs,
+        disconnected: isLocal ? false : p.disconnected,
+        isLocal,
+        sortScore,
+      };
+    });
+
+    entries.sort((a, b) => b.sortScore - a.sortScore);
+    for (let i = 0; i < entries.length; i++) entries[i].rank = i + 1;
+    return entries;
+  }
+
   private startCountdown(): void {
     this.audio.unlock();
+    this.isMultiplayer = false;
+    this.clearRemoteVisuals();
+    this.lobby.showScreen('hidden');
+    this.hud.setMultiplayerHudVisible(false);
+    for (const r of this.racers) r.visual.root.visible = true;
     this.resetGridPositions();
     this.savedBestTimeBeforeFinish = this.bestTime;
     this.mode = 'countdown';
@@ -1051,6 +1392,12 @@ export class GameEngine {
   }
 
   private returnToMenu(): void {
+    this.isMultiplayer = false;
+    this.clearRemoteVisuals();
+    this.lobby.showScreen('hidden');
+    this.hud.setMultiplayerHudVisible(false);
+    this.hud.hideMultiplayerFinish();
+    for (const r of this.racers) r.visual.root.visible = true;
     this.resetGridPositions();
     this.mode = 'menu';
     this.hud.setMode('menu');
@@ -1061,6 +1408,7 @@ export class GameEngine {
   private silenceAudio(): void {
     this.audioFrame.active = false;
     this.audio.update(this.audioFrame, 0.016);
+    this.audio.silenceRemoteCars();
   }
 
   private togglePause(): void {
@@ -1251,6 +1599,7 @@ export class GameEngine {
   }
 
   private resolveCollisions(): void {
+    if (this.isMultiplayer && !NETWORK_CONFIG.enableCollisions) return;
     for (let i = 0; i < this.racers.length; i++) {
       for (let j = i + 1; j < this.racers.length; j++) {
         const a = this.racers[i];
@@ -1429,7 +1778,7 @@ export class GameEngine {
   }
 
   private updateCamera(dt: number): void {
-    if (this.mode === 'menu') {
+    if (this.mode === 'menu' || this.mode === 'lobby') {
       this.camCtrl.updateMenu(dt, this.menuTime, this.track, this.vehicle.render);
       return;
     }
@@ -1597,11 +1946,18 @@ export class GameEngine {
     const dt = Math.min(0.05, Math.max(0.001, rawDt));
     this.globalTime += dt;
 
-    if (this.mode === 'menu') {
+    if (this.mode === 'menu' || this.mode === 'lobby') {
       this.menuTime += dt;
     } else if (this.mode === 'countdown') {
-      this.countdownTimer -= dt;
-      const step = Math.ceil(this.countdownTimer);
+      let step = 0;
+      if (this.isMultiplayer) {
+        const remainSec = (this.mpStartAtServerMs - this.network.getServerNow()) / 1000;
+        step = Math.ceil(remainSec);
+        this.updateRemoteCarsAndAudio(dt);
+      } else {
+        this.countdownTimer -= dt;
+        step = Math.ceil(this.countdownTimer);
+      }
       if (step !== this.lastCountdownStep) {
         this.lastCountdownStep = step;
         if (step >= 1 && step <= 3) {
@@ -1614,6 +1970,9 @@ export class GameEngine {
           this.vibrate([40, 20, 60]);
           this.mode = 'racing';
           this.hud.setMode('racing');
+          if (this.isMultiplayer) {
+            void this.network.markRacingStatus();
+          }
         }
       }
       // Subtle idle rev sound during countdown
@@ -1641,18 +2000,45 @@ export class GameEngine {
       this.scrapeCooldown = Math.max(0, this.scrapeCooldown - dt);
 
       this.updatePlayerPhysics(dt, nowMs);
-      this.updateAiPhysics(dt);
-      this.resolveCollisions();
-      this.updateGhost(dt);
 
-      for (const r of this.racers) {
-        this.placeRacerMesh(r);
-        // Dynamic LOD1/LOD2 switching for AI cars based on distance to player
-        if (!r.isPlayer) {
-          const dist = Math.abs(r.s - this.player.s);
-          r.visual.setLod(dist > 85 ? 'lod2' : 'lod1');
+      if (this.isMultiplayer) {
+        this.placeRacerMesh(this.player);
+        this.player.visual.updateEffects(
+          dt,
+          this.player.speedMs,
+          this.player.steerVisual,
+          this.player.braking,
+          this.player.nitroActive,
+          this.globalTime
+        );
+        // Send compact local state at ~10 Hz (writes ONLY to players/{uid}/state)
+        const snap = this.vehicle.render;
+        this.network.sendCarState(
+          snap.wx,
+          snap.wy + snap.bodyHeave,
+          snap.wz,
+          snap.heading,
+          snap.speedMs,
+          snap.steerAngleRad,
+          snap.drifting,
+          snap.brake > 0.12,
+          nowMs
+        );
+        this.updateRemoteCarsAndAudio(dt);
+      } else {
+        this.updateAiPhysics(dt);
+        this.resolveCollisions();
+        this.updateGhost(dt);
+
+        for (const r of this.racers) {
+          this.placeRacerMesh(r);
+          // Dynamic LOD1/LOD2 switching for AI cars based on distance to player
+          if (!r.isPlayer) {
+            const dist = Math.abs(r.s - this.player.s);
+            r.visual.setLod(dist > 85 ? 'lod2' : 'lod1');
+          }
+          r.visual.updateEffects(dt, r.speedMs, r.steerVisual, r.braking, r.nitroActive, this.globalTime);
         }
-        r.visual.updateEffects(dt, r.speedMs, r.steerVisual, r.braking, r.nitroActive, this.globalTime);
       }
 
       // Checkpoints & zone banner
@@ -1663,11 +2049,30 @@ export class GameEngine {
           this.hud.showCheckpointFlash(nextCp.label);
           this.audio.playCheckpoint();
           this.vibrate(22);
+          if (this.isMultiplayer) {
+            this.network.sendProgress(this.mpCurrentLap, this.passedCheckpoints, this.player.s, false, 0);
+          }
         }
       }
 
-      // Overtake detection!
-      const rank = this.getPlayerRank();
+      // Periodic progress sync during multiplayer (~2 Hz keeps Firebase writes very cheap)
+      if (this.isMultiplayer) {
+        this.mpProgressSendTimer += dt;
+        if (this.mpProgressSendTimer >= 0.5) {
+          this.mpProgressSendTimer = 0;
+          this.network.sendProgress(this.mpCurrentLap, this.passedCheckpoints, this.player.s, false, 0);
+        }
+      }
+
+      // Compute rank (multiplayer standings OR single-player AI pack)
+      let rank = this.getPlayerRank();
+      let mpStandings: StandingEntry[] | null = null;
+      if (this.isMultiplayer) {
+        mpStandings = this.computeMultiplayerStandings();
+        const meEntry = mpStandings.find((e) => e.isLocal);
+        if (meEntry) rank = meEntry.rank;
+      }
+
       if (rank < this.lastPlayerRank) {
         this.hud.showAlert(`OVERTAKE +${this.lastPlayerRank - rank}`, 'cyan', 1.45);
         this.audio.playOvertake();
@@ -1676,28 +2081,51 @@ export class GameEngine {
       }
       this.lastPlayerRank = rank;
 
-      // Finish line check!
-      if (this.player.s >= this.track.finishS) {
+      // Lap / Finish line check!
+      const crossedFinish = this.player.s >= this.track.finishS;
+      if (this.isMultiplayer && crossedFinish && this.mpCurrentLap < this.mpTotalLaps) {
+        this.mpCurrentLap++;
+        this.passedCheckpoints = 0;
+        const keepLat = this.player.x;
+        this.vehicle.reset(14, keepLat);
+        this.player.s = 14;
+        this.placeRacerMesh(this.player);
+        this.camCtrl.snapBehind(this.track, this.vehicle.render);
+        this.hud.showAlert(
+          this.mpCurrentLap === this.mpTotalLaps ? 'FINAL LAP!' : `LAP ${this.mpCurrentLap}/${this.mpTotalLaps}`,
+          'cyan',
+          1.45
+        );
+        this.audio.playCheckpoint();
+        this.network.sendProgress(this.mpCurrentLap, 0, this.player.s, false, 0);
+      } else if (crossedFinish) {
         this.mode = 'finished';
         this.player.finished = true;
         this.player.finishTime = this.raceTime;
-        const isNewBest = this.savedBestTimeBeforeFinish === null || this.raceTime < this.savedBestTimeBeforeFinish;
-        if (isNewBest) {
-          this.bestTime = this.raceTime;
-          this.bestGhost = this.currentGhost.slice();
-          try {
-            localStorage.setItem(BEST_TIME_KEY, this.raceTime.toFixed(3));
-            localStorage.setItem(BEST_GHOST_KEY, JSON.stringify(this.bestGhost));
-          } catch {
-            // ignore
-          }
-        }
-        this.hud.setBestTime(this.bestTime);
-        this.hud.showFinish(rank, this.raceTime, this.bestTime ?? this.raceTime, isNewBest);
-        this.hud.setMode('finished');
         this.audio.playFinish();
         this.vibrate([50, 30, 50, 30, 100]);
         this.silenceAudio();
+        this.hud.setMode('finished');
+
+        if (this.isMultiplayer) {
+          this.network.sendProgress(this.mpCurrentLap, this.track.checkpoints.length, this.track.finishS, true, this.raceTime * 1000);
+          const finalStandings = this.computeMultiplayerStandings();
+          this.hud.showMultiplayerFinish(finalStandings, Boolean(this.mpRoomSnap?.isHost));
+        } else {
+          const isNewBest = this.savedBestTimeBeforeFinish === null || this.raceTime < this.savedBestTimeBeforeFinish;
+          if (isNewBest) {
+            this.bestTime = this.raceTime;
+            this.bestGhost = this.currentGhost.slice();
+            try {
+              localStorage.setItem(BEST_TIME_KEY, this.raceTime.toFixed(3));
+              localStorage.setItem(BEST_GHOST_KEY, JSON.stringify(this.bestGhost));
+            } catch {
+              // ignore
+            }
+          }
+          this.hud.setBestTime(this.bestTime);
+          this.hud.showFinish(rank, this.raceTime, this.bestTime ?? this.raceTime, isNewBest);
+        }
       } else {
         const snap = this.vehicle.render;
         const zoneNames: Record<string, string> = {
@@ -1720,6 +2148,14 @@ export class GameEngine {
           this.raceTime
         );
 
+        if (this.isMultiplayer && mpStandings) {
+          this.mpStandingsTimer += dt;
+          if (this.mpStandingsTimer >= 0.2) {
+            this.mpStandingsTimer = 0;
+            this.hud.updateMultiplayerStandings(mpStandings, this.mpCurrentLap, this.mpTotalLaps);
+          }
+        }
+
         // Update 3-layer Web Audio engine with zero allocations
         this.audioFrame.active = true;
         this.audioFrame.rpm = snap.rpm;
@@ -1736,6 +2172,9 @@ export class GameEngine {
         this.audioFrame.airborne = snap.airborne;
         this.audio.update(this.audioFrame, dt);
       }
+    } else if (this.mode === 'finished' && this.isMultiplayer) {
+      // Keep rendering remote cars crossing the finish line smoothly!
+      this.updateRemoteCarsAndAudio(dt);
     }
 
     this.updateParticles(dt);
@@ -1771,6 +2210,7 @@ export class GameEngine {
 
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
+    this.network.dispose();
     this.controls.dispose();
     this.composer.dispose();
     this.renderer.dispose();

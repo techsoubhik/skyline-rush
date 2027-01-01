@@ -12,8 +12,23 @@ import type { VehicleSnapshot, WheelTelemetry } from './vehicle';
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 export type Difficulty = 'easy' | 'medium' | 'hard';
 
+export interface StandingEntry {
+  uid: string;
+  name: string;
+  color: string;
+  rank: number;
+  lap: number;
+  finished: boolean;
+  finishTimeMs: number;
+  disconnected: boolean;
+  isLocal: boolean;
+}
+
 export interface HudCallbacks {
   onStartRace: () => void;
+  onOpenMultiplayer: () => void;
+  onRematch: () => void;
+  onLeaveMultiplayer: () => void;
   onToggleCamera: () => void;
   onToggleSound: () => void;
   onToggleVibration: () => void;
@@ -99,6 +114,16 @@ export class GameHud {
   private finishBestEl: HTMLElement;
   private finishNewBestEl: HTMLElement;
 
+  // Multiplayer HUD elements
+  private posTotalEl: HTMLElement;
+  private mpLapBadgeEl: HTMLElement;
+  private mpStandingsEl: HTMLElement;
+  private mpReconnEl: HTMLElement;
+  private mpFinishEl: HTMLElement;
+  private mpFinishListEl: HTMLElement;
+  private mpRematchBtn: HTMLButtonElement;
+  public readonly mpNameTagsLayer: HTMLElement;
+
   // Settings panel refs
   private presetBtns: HTMLButtonElement[] = [];
   private driveBtns: HTMLButtonElement[] = [];
@@ -156,12 +181,14 @@ export class GameHud {
     }).join('');
 
     root.innerHTML = `
+      <div class="mp-name-tags" id="mp-name-tags" aria-hidden="true"></div>
       <div class="hud" id="hud">
         <div class="hud-top">
           <div class="hud-top-row">
             <div class="pos-block" aria-live="polite">
               <span class="pos-num" id="hud-pos">03</span>
-              <span class="pos-total">/ 04</span>
+              <span class="pos-total" id="hud-pos-total">/ 04</span>
+              <span class="mp-lap-badge" id="mp-lap-badge" hidden>LAP 1/1</span>
             </div>
             <div class="hud-actions">
               <button type="button" class="slant-btn" id="btn-dbg" aria-label="Toggle telemetry debug overlay">
@@ -195,6 +222,9 @@ export class GameHud {
             <span class="hud-surface" id="hud-surface">TARMAC</span>
             <span class="hud-timer" id="hud-timer">00:00.00</span>
           </div>
+
+          <div class="mp-reconn-pill" id="mp-reconn-pill" hidden>Reconnecting…</div>
+          <div class="mp-standings" id="mp-standings" hidden></div>
 
           <div class="alert-slot">
             <div class="alert-banner" id="hud-alert" role="status" aria-live="polite">
@@ -326,9 +356,14 @@ export class GameHud {
               <button type="button" class="opt-pill is-diff" data-diff="hard"><span>HARD</span></button>
             </div>
           </div>
-          <button type="button" class="cta-btn" id="btn-start">
-            <span>START RACE</span>
-          </button>
+          <div class="menu-mode-row">
+            <button type="button" class="cta-btn" id="btn-start">
+              <span>SINGLE PLAYER</span>
+            </button>
+            <button type="button" class="cta-btn cta-btn-mp" id="btn-multiplayer">
+              <span>MULTIPLAYER</span>
+            </button>
+          </div>
           <div class="menu-footnote">
             <span>120 Hz Pacejka Tyres &middot; Tilt / Slider / Touch &middot; Drift-Hold Auto Gear</span>
             <span>"Orange Track Special" by <a href="https://vinish.dev/free-3d-models/" target="_blank" rel="noopener noreferrer">vinish.dev</a>, CC BY 4.0</span>
@@ -467,6 +502,19 @@ export class GameHud {
           </div>
         </div>
       </section>
+      <section class="overlay overlay-center" id="mp-finish-overlay" aria-label="Multiplayer Results">
+        <div class="modal-card mp-card">
+          <div class="modal-header">
+            <span class="modal-kicker">Online Race Complete</span>
+            <h2 class="modal-title">RESULTS</h2>
+          </div>
+          <div class="mp-player-list" id="mp-finish-list"></div>
+          <div class="modal-actions">
+            <button type="button" class="cta-btn" id="mp-btn-rematch"><span>REMATCH</span></button>
+            <button type="button" class="secondary-btn" id="mp-btn-finish-leave"><span>LEAVE ROOM</span></button>
+          </div>
+        </div>
+      </section>
     `;
 
     // Query HUD elements
@@ -481,6 +529,14 @@ export class GameHud {
     this.debugContentEl = root.querySelector('#debug-content')!;
 
     this.posNumEl = root.querySelector('#hud-pos')!;
+    this.posTotalEl = root.querySelector('#hud-pos-total')!;
+    this.mpLapBadgeEl = root.querySelector('#mp-lap-badge')!;
+    this.mpStandingsEl = root.querySelector('#mp-standings')!;
+    this.mpReconnEl = root.querySelector('#mp-reconn-pill')!;
+    this.mpFinishEl = root.querySelector('#mp-finish-overlay')!;
+    this.mpFinishListEl = root.querySelector('#mp-finish-list')!;
+    this.mpRematchBtn = root.querySelector('#mp-btn-rematch')!;
+    this.mpNameTagsLayer = root.querySelector('#mp-name-tags')!;
     this.progressFillEl = root.querySelector('#progress-fill')!;
     this.tickEls = Array.from(root.querySelectorAll('.progress-tick'));
     this.zoneEl = root.querySelector('#hud-zone')!;
@@ -566,6 +622,12 @@ export class GameHud {
       unlock();
       cb.onStartRace();
     });
+    this.root.querySelector('#btn-multiplayer')!.addEventListener('click', () => {
+      unlock();
+      cb.onOpenMultiplayer();
+    });
+    this.mpRematchBtn.addEventListener('click', () => cb.onRematch());
+    this.root.querySelector('#mp-btn-finish-leave')!.addEventListener('click', () => cb.onLeaveMultiplayer());
     this.camBtn.addEventListener('click', cb.onToggleCamera);
     this.soundBtn.addEventListener('click', cb.onToggleSound);
     this.debugBtn.addEventListener('click', cb.onToggleDebug);
@@ -820,13 +882,77 @@ export class GameHud {
     return this.debugVisible;
   }
 
-  public setMode(mode: 'menu' | 'countdown' | 'racing' | 'paused' | 'finished'): void {
+  public setMode(mode: 'menu' | 'countdown' | 'racing' | 'paused' | 'finished' | 'lobby'): void {
     this.menuEl.classList.toggle('is-visible', mode === 'menu');
     this.hudEl.classList.toggle('is-visible', mode === 'countdown' || mode === 'racing' || mode === 'paused');
     this.countdownEl.classList.toggle('is-visible', mode === 'countdown');
     this.pauseEl.classList.toggle('is-visible', mode === 'paused');
     this.finishEl.classList.toggle('is-visible', mode === 'finished');
+    if (mode !== 'finished') this.mpFinishEl.classList.remove('is-visible');
     if (mode !== 'racing') this.controls.clear();
+  }
+
+  public setMultiplayerHudVisible(visible: boolean, totalPlayers = 4, lap = 1, totalLaps = 1): void {
+    this.mpLapBadgeEl.hidden = !visible;
+    this.mpStandingsEl.hidden = !visible;
+    this.posTotalEl.textContent = `/ ${String(Math.max(1, totalPlayers)).padStart(2, '0')}`;
+    if (visible) {
+      this.mpLapBadgeEl.textContent = `LAP ${lap}/${totalLaps}`;
+    } else {
+      this.mpReconnEl.hidden = true;
+      this.mpNameTagsLayer.innerHTML = '';
+    }
+  }
+
+  public setReconnecting(reconnecting: boolean): void {
+    this.mpReconnEl.hidden = !reconnecting;
+  }
+
+  private escapeHtml(str: string): string {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  public updateMultiplayerStandings(standings: readonly StandingEntry[], lap: number, totalLaps: number): void {
+    this.posTotalEl.textContent = `/ ${String(Math.max(1, standings.length)).padStart(2, '0')}`;
+    this.mpLapBadgeEl.textContent = `LAP ${lap}/${totalLaps}`;
+    this.mpStandingsEl.innerHTML = standings
+      .map((s) => {
+        const cls = s.isLocal ? ' is-me' : s.disconnected ? ' is-dc' : '';
+        const tag = s.disconnected ? ' DC' : s.finished ? ' FIN' : '';
+        return `<div class="mp-st-row${cls}"><span class="mp-st-rank">${s.rank}</span><span class="mp-st-dot" style="background:${s.color}"></span><span class="mp-st-name">${this.escapeHtml(s.name)}${tag}</span></div>`;
+      })
+      .join('');
+  }
+
+  public showMultiplayerFinish(standings: readonly StandingEntry[], isHost: boolean): void {
+    this.finishEl.classList.remove('is-visible');
+    this.mpFinishEl.classList.add('is-visible');
+    this.mpFinishListEl.innerHTML = standings
+      .map((s) => {
+        const timeStr = s.disconnected
+          ? 'DISCONNECTED'
+          : s.finished
+            ? formatRaceTime(s.finishTimeMs / 1000)
+            : 'RACING…';
+        return `<div class="mp-player-row${s.isLocal ? ' is-me-row' : ''}">
+          <span class="mp-st-rank mp-res-rank">#${s.rank}</span>
+          <span class="mp-color-dot" style="background:${s.color}"></span>
+          <span class="mp-player-name">${this.escapeHtml(s.name)}</span>
+          <span class="mp-res-time">${timeStr}</span>
+        </div>`;
+      })
+      .join('');
+    this.mpRematchBtn.disabled = !isHost;
+    const span = this.mpRematchBtn.querySelector('span');
+    if (span) span.textContent = isHost ? 'REMATCH' : 'WAITING FOR HOST…';
+  }
+
+  public hideMultiplayerFinish(): void {
+    this.mpFinishEl.classList.remove('is-visible');
   }
 
   public setCountdown(text: string, isGo: boolean): void {

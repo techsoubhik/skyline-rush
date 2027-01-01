@@ -30,6 +30,14 @@ export interface EngineAudioFrame {
   airborne: boolean;
 }
 
+export interface RemoteCarAudioSlot {
+  active: boolean;
+  distance: number;
+  speedMs: number;
+  drifting: boolean;
+  braking: boolean;
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
@@ -101,6 +109,15 @@ export class SoundEngine {
     gearWhineVol: 0.12,
     backfireLevel: 0.65,
   };
+
+  // Remote multiplayer car voices (max 3 other cars, distance-attenuated, zero allocs)
+  private remoteVoices: {
+    osc: OscillatorNode;
+    filter: BiquadFilterNode;
+    engGain: GainNode;
+    tyreFilter: BiquadFilterNode;
+    tyreGain: GainNode;
+  }[] = [];
 
   public muted = false;
   public masterVolume = 0.62;
@@ -361,10 +378,87 @@ export class SoundEngine {
     this.scrapeGain.connect(comp);
     scrapeSrc.start();
 
+    // Pre-allocate 3 lightweight remote car audio voices (engine + tyre squeal)
+    for (let i = 0; i < 3; i++) {
+      const rOsc = this.ctx.createOscillator();
+      rOsc.type = 'sawtooth';
+      rOsc.frequency.value = 82 + i * 7;
+      const rFilter = this.ctx.createBiquadFilter();
+      rFilter.type = 'lowpass';
+      rFilter.frequency.value = 420;
+      rFilter.Q.value = 1.6;
+      const rEngGain = this.ctx.createGain();
+      rEngGain.gain.value = 0;
+      rOsc.connect(rFilter);
+      rFilter.connect(rEngGain);
+      rEngGain.connect(comp);
+      rOsc.start();
+
+      const rTyreSrc = this.ctx.createBufferSource();
+      rTyreSrc.buffer = this.noiseBuffer;
+      rTyreSrc.loop = true;
+      const rTyreFilter = this.ctx.createBiquadFilter();
+      rTyreFilter.type = 'bandpass';
+      rTyreFilter.frequency.value = 1480 + i * 90;
+      rTyreFilter.Q.value = 5.5;
+      const rTyreGain = this.ctx.createGain();
+      rTyreGain.gain.value = 0;
+      rTyreSrc.connect(rTyreFilter);
+      rTyreFilter.connect(rTyreGain);
+      rTyreGain.connect(comp);
+      rTyreSrc.start();
+
+      this.remoteVoices.push({
+        osc: rOsc,
+        filter: rFilter,
+        engGain: rEngGain,
+        tyreFilter: rTyreFilter,
+        tyreGain: rTyreGain,
+      });
+    }
+
     this.initialized = true;
 
     if (this.profile.samples) {
       void this.loadEngineSamples(this.profile.samples);
+    }
+  }
+
+  public updateRemoteCars(slots: readonly RemoteCarAudioSlot[], maxDist = 120): void {
+    if (!this.initialized || !this.ctx || this.remoteVoices.length === 0) return;
+    const now = this.ctx.currentTime;
+    const invRange = 1 / Math.max(10, maxDist);
+
+    for (let i = 0; i < this.remoteVoices.length; i++) {
+      const v = this.remoteVoices[i];
+      const s = slots[i];
+      if (!s || !s.active || this.muted || s.distance >= maxDist) {
+        v.engGain.gain.setTargetAtTime(0, now, 0.08);
+        v.tyreGain.gain.setTargetAtTime(0, now, 0.06);
+        continue;
+      }
+
+      const dNorm = clamp(1 - s.distance * invRange, 0, 1);
+      const falloff = dNorm * dNorm * (1 / (1 + (s.distance / 22) * (s.distance / 22)));
+      const spdNorm = clamp(s.speedMs / 90, 0, 1);
+      const freq = 58 + spdNorm * 165 + (i % 2) * 8;
+      v.osc.frequency.setTargetAtTime(freq, now, 0.05);
+      v.filter.frequency.setTargetAtTime(240 + spdNorm * 880, now, 0.06);
+      // Quieter than player car so player engine always dominates
+      v.engGain.gain.setTargetAtTime(falloff * (0.04 + spdNorm * 0.08), now, 0.05);
+
+      const tyreLevel = (s.drifting ? 0.075 : s.braking && s.speedMs > 16 ? 0.035 : 0) * falloff;
+      v.tyreGain.gain.setTargetAtTime(tyreLevel, now, 0.05);
+      v.tyreFilter.frequency.setTargetAtTime(1280 + spdNorm * 480, now, 0.06);
+    }
+  }
+
+  public silenceRemoteCars(): void {
+    if (!this.initialized || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (let i = 0; i < this.remoteVoices.length; i++) {
+      this.remoteVoices[i].engGain.gain.setTargetAtTime(0, now, 0.08);
+      this.remoteVoices[i].tyreGain.gain.setTargetAtTime(0, now, 0.06);
     }
   }
 
