@@ -1234,12 +1234,17 @@
 /* ---------- Multiplayer Menu, Lobby & Live HUD ---------- */
 .menu-mode-row {
   display: flex;
-  gap: 10px;
+  gap: 8px;
+  width: 100%;
 }
 
 .menu-mode-row .cta-btn {
-  font-size: clamp(1.05rem, 4.3vw, 1.32rem);
-  padding: 0 8px;
+  flex: 1 1 0;
+  min-inline-size: 0;
+  font-size: clamp(0.92rem, 4vw, 1.24rem);
+  letter-spacing: 0.06em;
+  padding: 0 6px;
+  white-space: nowrap;
 }
 
 .cta-btn-mp {
@@ -1598,6 +1603,14 @@
 .mp-car-tag.is-dc {
   opacity: 0.5;
   border-color: rgba(255, 58, 45, 0.7);
+}
+
+.mp-standings[hidden],
+.mp-reconn-pill[hidden],
+.mp-lap-badge[hidden],
+.mp-error[hidden],
+.mp-conn-banner[hidden] {
+  display: none !important;
 }
 
 

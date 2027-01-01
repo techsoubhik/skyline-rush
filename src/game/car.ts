@@ -43,14 +43,32 @@ export interface CarVisual {
   ) => void;
 }
 
-const MODEL_URL = '/models/orange-track-special.glb';
+const MODEL_URL = `${import.meta.env.BASE_URL}models/orange-track-special.glb`;
 let sharedGltfPromise: Promise<GLTF> | null = null;
+
+async function fetchCarGltfWithRetry(retries = 3): Promise<GLTF> {
+  const loader = new GLTFLoader();
+  loader.setMeshoptDecoder(MeshoptDecoder);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      return await loader.loadAsync(MODEL_URL);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries - 1) {
+        await new Promise((res) => setTimeout(res, 600 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr;
+}
 
 export function loadCarAsset(): Promise<GLTF> {
   if (!sharedGltfPromise) {
-    const loader = new GLTFLoader();
-    loader.setMeshoptDecoder(MeshoptDecoder);
-    sharedGltfPromise = loader.loadAsync(MODEL_URL);
+    sharedGltfPromise = fetchCarGltfWithRetry(3).catch((err) => {
+      sharedGltfPromise = null;
+      throw err;
+    });
   }
   return sharedGltfPromise;
 }
@@ -199,9 +217,10 @@ function tuneCarMaterials(
         if (cloned.normalMap) cloned.normalMap.anisotropy = maxAniso;
         if (cloned.roughnessMap) cloned.roughnessMap.anisotropy = maxAniso;
 
-        // Repaint car body shell for AI cars while keeping player's original Tangerine metallic flake paint
+        // Repaint car body shell for AI cars or non-default player colour selection,
+        // keeping the original Tangerine metallic flake paint as the default.
         if (mn.includes('Paint_Tangerine')) {
-          if (!livery.isPlayer) {
+          if (!livery.isPlayer || (livery.bodyHex && livery.bodyHex !== 0xde4b24)) {
             cloned.color.setHex(livery.bodyHex);
           }
           cloned.metalness = livery.isPlayer ? 0.62 : 0.48;
@@ -499,32 +518,84 @@ export function buildCarFromGltf(
 }
 
 /**
- * Lightweight placeholder box car while the GLB streams in (replaced immediately once loaded).
+ * Lightweight supercar silhouette placeholder while the GLB streams in (replaced immediately once loaded).
  */
 export function buildPlaceholderCar(livery: CarLivery, textures: GameTextures): CarVisual {
   const root = new THREE.Group();
   const bodyTilt = new THREE.Group();
   root.add(bodyTilt);
 
-  const body = new THREE.Mesh(
-    new THREE.BoxGeometry(1.9, 0.75, 4.3),
-    new THREE.MeshStandardMaterial({
-      color: livery.isGhost ? 0x24f0ff : livery.bodyHex,
-      transparent: Boolean(livery.isGhost),
-      opacity: livery.isGhost ? 0.3 : 1,
-      roughness: 0.25,
-      metalness: 0.5,
-    })
-  );
-  body.position.y = 0.62;
+  const isGhost = Boolean(livery.isGhost);
+  const paintMat = new THREE.MeshStandardMaterial({
+    color: isGhost ? 0x24f0ff : livery.bodyHex,
+    transparent: isGhost,
+    opacity: isGhost ? 0.3 : 1,
+    roughness: 0.24,
+    metalness: 0.58,
+  });
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: isGhost ? 0x24f0ff : 0x101824,
+    transparent: isGhost,
+    opacity: isGhost ? 0.2 : 1,
+    roughness: 0.08,
+    metalness: 0.85,
+  });
+  const darkMat = new THREE.MeshStandardMaterial({
+    color: isGhost ? 0x24f0ff : 0x181b22,
+    transparent: isGhost,
+    opacity: isGhost ? 0.2 : 1,
+    roughness: 0.72,
+    metalness: 0.2,
+  });
+
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.52, 4.35), paintMat);
+  body.position.y = 0.54;
   bodyTilt.add(body);
 
-  const tailLightMat = new THREE.MeshStandardMaterial({ color: 0x3a0202, emissive: 0xff0c0a, emissiveIntensity: 2.2 });
-  const brakeStripMat = new THREE.MeshStandardMaterial({ color: 0x3d0402, emissive: 0xff1c0c, emissiveIntensity: 2.0 });
+  const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.44, 2.05), glassMat);
+  cabin.position.set(0, 0.96, 0.08);
+  bodyTilt.add(cabin);
+
+  const wing = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.08, 0.38), darkMat);
+  wing.position.set(0, 1.02, 1.98);
+  bodyTilt.add(wing);
+
+  const tailLightMat = new THREE.MeshStandardMaterial({ color: 0x3a0202, emissive: 0xff0c0a, emissiveIntensity: 2.6 });
+  const brakeStripMat = new THREE.MeshStandardMaterial({ color: 0x3d0402, emissive: 0xff1c0c, emissiveIntensity: 2.2 });
+  const tailBar = new THREE.Mesh(new THREE.BoxGeometry(1.68, 0.11, 0.08), tailLightMat);
+  tailBar.position.set(0, 0.62, 2.18);
+  bodyTilt.add(tailBar);
+
+  // 4 rotating wheels (front 2 mounted in steering pivots)
+  const wheelGeo = new THREE.CylinderGeometry(0.34, 0.34, 0.28, 14);
+  wheelGeo.rotateZ(Math.PI / 2);
+  const wheels: THREE.Object3D[] = [];
+  const frontWheelPivots: THREE.Object3D[] = [];
+  const coords: [number, number, boolean][] = [
+    [-0.94, -1.32, true],
+    [0.94, -1.32, true],
+    [-0.96, 1.32, false],
+    [0.96, 1.32, false],
+  ];
+  for (const [wx, wz, isFront] of coords) {
+    const w = new THREE.Mesh(wheelGeo, darkMat);
+    if (isFront) {
+      const pivot = new THREE.Group();
+      pivot.position.set(wx, 0.34, wz);
+      pivot.add(w);
+      bodyTilt.add(pivot);
+      frontWheelPivots.push(pivot);
+    } else {
+      w.position.set(wx, 0.34, wz);
+      bodyTilt.add(w);
+    }
+    wheels.push(w);
+  }
+
   const tailGlowMat = new THREE.MeshBasicMaterial({
     map: textures.tailGlowMap,
     transparent: true,
-    opacity: livery.isGhost ? 0 : 0.65,
+    opacity: isGhost ? 0 : 0.68,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
@@ -533,13 +604,22 @@ export function buildPlaceholderCar(livery: CarLivery, textures: GameTextures): 
   tailGlowMesh.position.set(0, 0.03, 3.8);
   root.add(tailGlowMesh);
 
+  let wheelAngle = 0;
+  const updateEffects = (dt: number, speedMs: number, steer: number, braking: boolean) => {
+    wheelAngle += speedMs * dt * 2.85;
+    for (const w of wheels) w.rotation.x = wheelAngle;
+    for (const p of frontWheelPivots) p.rotation.y = -steer * 0.30;
+    tailLightMat.emissiveIntensity = braking ? 5.2 : 2.4;
+    if (!isGhost) tailGlowMat.opacity = braking ? 1.0 : 0.68;
+  };
+
   return {
     root,
     bodyTilt,
-    wheels: [],
-    frontWheelPivots: [],
+    wheels,
+    frontWheelPivots,
     steeringWheel: null,
-    rearWing: null,
+    rearWing: wing,
     wingBaseRotX: 0,
     tailLightMat,
     brakeStripMat,
@@ -552,6 +632,6 @@ export function buildPlaceholderCar(livery: CarLivery, textures: GameTextures): 
     activeLod: 'lod2',
     setLod: () => {},
     mixer: null,
-    updateEffects: () => {},
+    updateEffects,
   };
 }

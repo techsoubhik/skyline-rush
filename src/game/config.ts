@@ -248,7 +248,9 @@ export interface VehicleTuningConfig {
     /** Max yaw rate (rad/s) allowed before soft damping kicks in. */
     stabilityMaxYawRate: number;
 
-    /** Hard brake level (while turning) required to initiate a drift without handbrake. */
+    /** When false (default), ONLY the handbrake starts a drift. Set true to also allow hard-brake-turn drifts. */
+    allowBrakeToDrift: boolean;
+    /** Hard brake level (while turning) required to initiate a drift when `allowBrakeToDrift` is true. */
     driftBrakeThreshold: number;
     /** Rate at which rear grip smoothly recovers after releasing handbrake (1/s). */
     driftRecoveryRate: number;
@@ -528,6 +530,7 @@ function makeBaseConfig(): VehicleTuningConfig {
       stabilityStrength: 9500,
       stabilityMaxYawRate: 2.25,
 
+      allowBrakeToDrift: false,
       driftBrakeThreshold: 0.55,
       driftRecoveryRate: 2.8,
       driftWindowMinDeg: 14,

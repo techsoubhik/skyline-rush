@@ -562,8 +562,10 @@ export class GameEngine {
       .then((gltf) => {
         this.carGltf = gltf;
         for (const r of this.racers) {
+          const wasVisible = r.visual.root.visible;
           this.scene.remove(r.visual.root);
           r.visual = buildCarFromGltf(gltf, r.livery, this.textures, this.maxAniso);
+          r.visual.root.visible = wasVisible;
           this.scene.add(r.visual.root);
           this.placeRacerMesh(r);
         }
@@ -1650,9 +1652,9 @@ export class GameEngine {
       r.visual.root.position.set(snap.wx, snap.wy + snap.bodyHeave, snap.wz);
       r.visual.root.quaternion.setFromRotationMatrix(this.tmpBasis);
       r.visual.root.rotateY(snap.yawOffset);
-      // Real suspension pitch (dive under braking / squat on launch) & roll in corners!
-      r.visual.bodyTilt.rotation.z = -snap.bodyRoll;
-      r.visual.bodyTilt.rotation.x = snap.bodyPitch;
+      // Real suspension pitch (dive under braking / squat on launch) & roll outward in corners
+      r.visual.bodyTilt.rotation.z = snap.bodyRoll;
+      r.visual.bodyTilt.rotation.x = -snap.bodyPitch;
     } else {
       r.visual.root.position.copy(this.tmpPos).addScaledVector(this.tmpRight, r.x);
       r.visual.root.quaternion.setFromRotationMatrix(this.tmpBasis);

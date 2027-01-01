@@ -104,7 +104,12 @@ export class LobbyUI {
           ${
             isFirebaseConfigured
               ? ''
-              : `<div class="mp-notice">Firebase config not found. Add <code>VITE_FIREBASE_*</code> in <code>.env.local</code> (see <code>FIREBASE_SETUP.md</code>) to enable online rooms.</div>`
+              : `<div class="mp-notice">
+                  <strong>Firebase setup required (free Spark plan):</strong><br/>
+                  1. Create a Firebase project &amp; enable <em>Auth → Anonymous</em>.<br/>
+                  2. Create a <em>Realtime Database</em> &amp; publish <code>database.rules.json</code>.<br/>
+                  3. Add <code>VITE_FIREBASE_API_KEY</code>, <code>VITE_FIREBASE_AUTH_DOMAIN</code>, <code>VITE_FIREBASE_DATABASE_URL</code>, <code>VITE_FIREBASE_PROJECT_ID</code>, and <code>VITE_FIREBASE_APP_ID</code> to <code>.env.local</code> (or Vercel Env Vars) and redeploy.
+                </div>`
           }
 
           <div class="modal-actions">

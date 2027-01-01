@@ -705,9 +705,12 @@ export class VehicleSim {
       : st.turnInRate;
     this.smoothedSteer = lerp(this.smoothedSteer, clamp(input.steer, -1, 1), clamp(dt * steerRate, 0, 1));
 
-    // Drift ONLY starts with handbrake OR hard braking while turning — NEVER from steering + throttle alone!
+    // Drift starts with the handbrake only (unless `allowBrakeToDrift` is explicitly enabled in config).
     const hardBrakeTurn =
-      brakeIn >= as.driftBrakeThreshold && Math.abs(this.smoothedSteer) > 0.35 && speedMs > 10;
+      as.allowBrakeToDrift &&
+      brakeIn >= as.driftBrakeThreshold &&
+      Math.abs(this.smoothedSteer) > 0.35 &&
+      speedMs > 10;
     const driftRequested = hbIn > 0.2 || hardBrakeTurn;
     if (driftRequested && speedMs > 8) {
       this.driftModeActive = true;
