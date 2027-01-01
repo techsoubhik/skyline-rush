@@ -1617,46 +1617,6 @@
 
 /* ================= AUTH, PROFILE, GARAGE & FRIENDS ================= */
 
-.auth-card {
-  width: min(400px, 92vw);
-  text-align: center;
-  gap: 14px;
-}
-
-.auth-brand {
-  align-items: center;
-}
-
-.auth-copy {
-  margin: 0;
-  font-family: 'Inter', system-ui, sans-serif;
-  font-size: 13.5px;
-  line-height: 1.45;
-  color: rgba(246, 248, 252, 0.78);
-}
-
-.auth-status {
-  padding: 8px 12px;
-  border-radius: 10px;
-  background: rgba(36, 240, 255, 0.12);
-  border: 1px solid rgba(36, 240, 255, 0.35);
-  color: #bdf9ff;
-  font-family: 'Inter', system-ui, sans-serif;
-  font-size: 12.5px;
-}
-
-.auth-google-btn {
-  background: #f8fafc;
-  color: #0b1322;
-}
-
-.auth-google-inner {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-}
-
 .sr-menu-actions {
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -1737,21 +1697,6 @@
   font-family: 'Inter', system-ui, sans-serif;
   font-size: 12px;
   color: rgba(255, 255, 255, 0.88);
-}
-
-.sr-friendcode-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.sr-friendcode-row code {
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: rgba(9, 17, 31, 0.7);
-  color: #24f0ff;
-  font-weight: 700;
-  letter-spacing: 0.08em;
 }
 
 .sr-stats-3 {
@@ -1923,32 +1868,10 @@
   color: #cbd5e1;
 }
 
-/* Friends & Invites */
-.sr-code-bar {
-  display: flex;
+.sr-car-tag {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 9px 12px;
-  border-radius: 10px;
-  background: rgba(36, 240, 255, 0.08);
-  border: 1px solid rgba(36, 240, 255, 0.28);
-  font-family: 'Inter', system-ui, sans-serif;
-  font-size: 13px;
-}
-
-.sr-code-bar strong {
-  color: #24f0ff;
-  letter-spacing: 0.1em;
-}
-
-.sr-add-row {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-.sr-add-row .mp-input {
-  flex: 1;
+  gap: 5px;
 }
 
 .sr-friend-row {
@@ -1968,117 +1891,8 @@
   color: rgba(246, 248, 252, 0.6);
 }
 
-.sr-presence-wrap {
-  position: relative;
-  display: inline-flex;
-  flex-shrink: 0;
-}
-
-.sr-dot {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: #64748b;
-  border: 2px solid #0b1322;
-}
-
-.sr-dot.is-online {
-  background: #34e886;
-  box-shadow: 0 0 8px rgba(52, 232, 134, 0.7);
-}
-
-.sr-mini-btn {
-  appearance: none;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  background: rgba(255, 255, 255, 0.1);
-  color: #f6f8fc;
-  border-radius: 7px;
-  padding: 5px 8px;
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.05em;
-  cursor: pointer;
-}
-
-.sr-mini-btn.is-accept {
-  background: rgba(52, 232, 134, 0.22);
-  border-color: rgba(52, 232, 134, 0.6);
-  color: #86efac;
-}
-
-.sr-mini-btn.is-decline {
-  background: rgba(255, 66, 82, 0.18);
-  border-color: rgba(255, 66, 82, 0.45);
-  color: #fda4af;
-}
-
-.sr-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: #ff3b4e;
-  color: #fff;
-  font-size: 11px;
-  font-weight: 800;
-  margin-left: 4px;
-}
-
-.sr-badge-inline {
-  vertical-align: middle;
-}
-
-.sr-empty {
-  font-family: 'Inter', system-ui, sans-serif;
-  font-size: 12.5px;
-  color: rgba(246, 248, 252, 0.55);
-  padding: 8px 2px;
-}
-
 .sr-car-tag {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-}
-
-.sr-invite-popup {
-  position: fixed;
-  left: 50%;
-  top: max(14px, env(safe-area-inset-top));
-  transform: translateX(-50%);
-  z-index: 95;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: min(390px, 92vw);
-  padding: 12px 14px;
-  border-radius: 14px;
-  background: rgba(11, 19, 34, 0.94);
-  border: 1.5px solid #24f0ff;
-  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(12px);
-}
-
-.sr-invite-popup-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  flex: 1;
-}
-
-.sr-invite-popup-body strong {
-  font-family: 'Inter', system-ui, sans-serif;
-  font-size: 13px;
-  color: #f6f8fc;
-}
-
-.sr-invite-popup-actions {
-  display: flex;
-  gap: 8px;
 }

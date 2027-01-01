@@ -29,7 +29,6 @@ export interface LobbyCallbacks {
   onStartRace: () => Promise<void>;
   onLeaveRoom: () => Promise<void>;
   onOpenGarage?: () => void;
-  onOpenInviteFriends?: () => void;
 }
 
 export class LobbyUI {
@@ -193,7 +192,6 @@ export class LobbyUI {
           <div class="mp-share-row">
             <button type="button" class="secondary-btn small-btn" id="mp-btn-copy"><span>COPY CODE</span></button>
             <button type="button" class="secondary-btn small-btn" id="mp-btn-share"><span>SHARE</span></button>
-            <button type="button" class="secondary-btn small-btn" id="mp-btn-invite"><span>INVITE</span></button>
             <button type="button" class="secondary-btn small-btn" id="mp-btn-garage"><span>GARAGE</span></button>
           </div>
 
@@ -345,9 +343,6 @@ export class LobbyUI {
       }
     });
 
-    this.container.querySelector('#mp-btn-invite')!.addEventListener('click', () => {
-      this.cb.onOpenInviteFriends?.();
-    });
     this.container.querySelector('#mp-btn-garage')!.addEventListener('click', () => {
       this.cb.onOpenGarage?.();
     });

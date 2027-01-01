@@ -19,9 +19,6 @@
         "selectedCarId": {
           ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 48"
         },
-        "friendCode": {
-          ".validate": "newData.isString() && newData.val().matches(/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/)"
-        },
         "stats": {
           "totalRaces": {
             ".validate": "newData.isNumber() && newData.val() >= 0"
@@ -42,14 +39,14 @@
         "name": {
           ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 16"
         },
-        "online": {
-          ".validate": "newData.isBoolean()"
+        "avatarId": {
+          ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 32"
         },
-        "roomCode": {
-          ".validate": "newData.isString() && newData.val().length <= 6"
+        "bannerId": {
+          ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 32"
         },
-        "roomStatus": {
-          ".validate": "newData.isString() && newData.val().length <= 16"
+        "selectedCarId": {
+          ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 48"
         }
       }
     },
@@ -58,41 +55,6 @@
         ".read": "auth != null",
         ".write": "auth != null && ( (!data.exists() && newData.val() == auth.uid) || (data.val() == auth.uid && (!newData.exists() || newData.val() == auth.uid)) )",
         ".validate": "!newData.exists() || (newData.isString() && newData.val() == auth.uid)"
-      }
-    },
-    "friendCodes": {
-      "$code": {
-        ".read": "auth != null",
-        ".write": "auth != null && ( (!data.exists() && newData.val() == auth.uid) || data.val() == auth.uid )",
-        ".validate": "$code.matches(/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/) && (!newData.exists() || newData.val() == auth.uid)"
-      }
-    },
-    "friends": {
-      "$uid": {
-        ".read": "auth != null && auth.uid == $uid",
-        "$friendUid": {
-          ".write": "auth != null && ( (auth.uid == $uid && (!newData.exists() || newData.val() == true)) || (auth.uid == $friendUid && !newData.exists()) || (auth.uid == $friendUid && newData.val() == true && root.child('friendRequests/' + auth.uid + '/' + $uid + '/status').val() == 'pending') )",
-          ".validate": "!newData.exists() || newData.val() == true"
-        }
-      }
-    },
-    "friendRequests": {
-      "$targetUid": {
-        ".read": "auth != null && auth.uid == $targetUid",
-        "$senderUid": {
-          ".read": "auth != null && (auth.uid == $targetUid || auth.uid == $senderUid)",
-          ".write": "auth != null && ( (auth.uid == $senderUid && $senderUid != $targetUid && (!newData.exists() || newData.child('status').val() == 'pending')) || (auth.uid == $targetUid && (!newData.exists() || newData.child('status').val() == 'accepted' || newData.child('status').val() == 'declined')) )",
-          ".validate": "!newData.exists() || (newData.child('fromUid').val() == $senderUid && newData.child('fromName').isString() && newData.child('status').isString())"
-        }
-      }
-    },
-    "invites": {
-      "$targetUid": {
-        ".read": "auth != null && auth.uid == $targetUid",
-        "$inviteId": {
-          ".write": "auth != null && ( (auth.uid == $targetUid) || (auth.uid != $targetUid && !data.exists() && newData.child('fromUid').val() == auth.uid && newData.child('status').val() == 'pending') )",
-          ".validate": "!newData.exists() || (newData.child('fromUid').isString() && newData.child('roomCode').isString() && newData.child('status').isString())"
-        }
       }
     },
     "rooms": {

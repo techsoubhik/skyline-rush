@@ -30,7 +30,6 @@ export interface HudCallbacks {
   onOpenMultiplayer: () => void;
   onOpenProfile?: () => void;
   onOpenGarage?: () => void;
-  onOpenFriends?: () => void;
   onRematch: () => void;
   onLeaveMultiplayer: () => void;
   onToggleCamera: () => void;
@@ -327,9 +326,6 @@ export class GameHud {
             </button>
             <button type="button" class="slant-btn" id="menu-garage-btn" aria-label="Open garage">
               <span>GARAGE</span>
-            </button>
-            <button type="button" class="slant-btn sr-badge-btn" id="menu-friends-btn" aria-label="Open friends">
-              <span>FRIENDS <b class="sr-badge sr-badge-inline" id="menu-friends-badge" hidden>0</b></span>
             </button>
             <button type="button" class="slant-btn" id="menu-settings-btn" aria-label="Open tuning settings">
               <span>TUNE</span>
@@ -649,10 +645,6 @@ export class GameHud {
     this.root.querySelector('#menu-garage-btn')!.addEventListener('click', () => {
       unlock();
       cb.onOpenGarage?.();
-    });
-    this.root.querySelector('#menu-friends-btn')!.addEventListener('click', () => {
-      unlock();
-      cb.onOpenFriends?.();
     });
     this.mpRematchBtn.addEventListener('click', () => cb.onRematch());
     this.root.querySelector('#mp-btn-finish-leave')!.addEventListener('click', () => cb.onLeaveMultiplayer());
@@ -1121,10 +1113,4 @@ export class GameHud {
     if (avatarEl) avatarEl.innerHTML = renderAvatarHtml(avatarId, 20);
   }
 
-  public setFriendsBadge(count: number): void {
-    const badge = this.root.querySelector('#menu-friends-badge') as HTMLElement | null;
-    if (!badge) return;
-    badge.textContent = String(count);
-    badge.hidden = count <= 0;
-  }
 }

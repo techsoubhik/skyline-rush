@@ -1,11 +1,13 @@
 /**
  * Profile data service + First-Time Setup & Profile Page UI.
  *
+ * Works with Firebase Anonymous Auth and caches the profile in localStorage
+ * so name, avatar, banner, stats, and selected car survive reloads seamlessly.
+ *
  * Database paths:
  * - `users/{uid}`          — canonical profile & race stats (owner read/write only)
- * - `publicProfiles/{uid}` — public card (name, avatar, banner, car, friendCode, presence)
+ * - `publicProfiles/{uid}` — public card (name, avatar, banner, selectedCarId)
  * - `usernames/{nameLower}`— uniqueness index mapping lowercase name -> uid
- * - `friendCodes/{code}`   — lookup index mapping 6-char friend code -> uid
  */
 
 import { get, ref, runTransaction, serverTimestamp, update, type Database } from 'firebase/database';
@@ -14,13 +16,13 @@ import {
   PROFILE_BANNERS,
   RACING_AVATARS,
   SOCIAL_CONFIG,
-  generateFriendCode,
   getBannerById,
   renderAvatarHtml,
   validateProfileName,
 } from './socialConfig';
 
 const OP_TIMEOUT_MS = 10_000;
+export const PROFILE_CACHE_KEY = 'skyline_rush_profile_v1';
 
 export interface ProfileStats {
   totalRaces: number;
@@ -36,7 +38,6 @@ export interface UserProfile {
   avatarId: string;
   bannerId: string;
   selectedCarId: string;
-  friendCode: string;
   stats: ProfileStats;
   createdAt: number;
   updatedAt: number;
@@ -49,11 +50,6 @@ export interface PublicProfile {
   avatarId: string;
   bannerId: string;
   selectedCarId: string;
-  friendCode: string;
-  online: boolean;
-  lastSeen: number;
-  roomCode: string;
-  roomStatus: string;
 }
 
 export function formatLapTime(sec: number): string {
@@ -65,13 +61,55 @@ export function formatLapTime(sec: number): string {
   return `${String(mins).padStart(2, '0')}:${String(whole).padStart(2, '0')}.${String(hundredths).padStart(2, '0')}`;
 }
 
+function readCachedProfile(): UserProfile | null {
+  try {
+    const raw = localStorage.getItem(PROFILE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<UserProfile> & { stats?: Partial<ProfileStats> };
+    if (!parsed.name) return null;
+    return {
+      uid: String(parsed.uid ?? ''),
+      name: String(parsed.name),
+      nameLower: String(parsed.nameLower || parsed.name.toLowerCase()),
+      avatarId: String(parsed.avatarId || SOCIAL_CONFIG.defaultAvatarId),
+      bannerId: String(parsed.bannerId || SOCIAL_CONFIG.defaultBannerId),
+      selectedCarId: String(parsed.selectedCarId || SOCIAL_CONFIG.defaultCarId),
+      stats: {
+        totalRaces: Number(parsed.stats?.totalRaces ?? 0),
+        wins: Number(parsed.stats?.wins ?? 0),
+        bestLapSec: Number(parsed.stats?.bestLapSec ?? 0),
+      },
+      createdAt: Number(parsed.createdAt ?? 0),
+      updatedAt: Number(parsed.updatedAt ?? 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedProfile(profile: UserProfile | null): void {
+  try {
+    if (!profile) {
+      localStorage.removeItem(PROFILE_CACHE_KEY);
+    } else {
+      localStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(profile));
+    }
+  } catch {
+    // ignore storage quota / private mode errors
+  }
+}
+
 export class ProfileService {
   private db: Database | null = null;
-  public current: UserProfile | null = null;
+  public current: UserProfile | null = readCachedProfile();
 
   private getDb(): Database {
     if (!this.db) this.db = getFirebaseServices().db;
     return this.db;
+  }
+
+  public getCached(): UserProfile | null {
+    return this.current;
   }
 
   public async loadProfile(uid: string): Promise<UserProfile | null> {
@@ -80,50 +118,90 @@ export class ProfileService {
     try {
       snap = await withTimeout(get(ref(db, `users/${uid}`)), OP_TIMEOUT_MS, 'Loading profile');
     } catch (err) {
-      throw new Error(formatRtdbError(err, 'Could not load profile'));
+      console.warn('[Profile] Remote load failed, using cached profile if available:', err);
+      if (this.current) {
+        this.current = { ...this.current, uid };
+        writeCachedProfile(this.current);
+      }
+      return this.current;
     }
+
     if (!snap.exists()) {
-      this.current = null;
+      // If we have a cached local profile (e.g. from before reload/migration), sync it up to RTDB
+      if (this.current?.name) {
+        const migrated: UserProfile = { ...this.current, uid, updatedAt: Date.now() };
+        this.current = migrated;
+        writeCachedProfile(migrated);
+        await this.syncProfileToDb(migrated).catch(() => undefined);
+        return migrated;
+      }
       return null;
     }
+
     const raw = snap.val() as Partial<UserProfile> & { stats?: Partial<ProfileStats> };
     if (!raw.name) {
-      this.current = null;
-      return null;
+      return this.current;
     }
+
+    const cached = this.current;
+    const remoteStats: ProfileStats = {
+      totalRaces: Number(raw.stats?.totalRaces ?? 0),
+      wins: Number(raw.stats?.wins ?? 0),
+      bestLapSec: Number(raw.stats?.bestLapSec ?? 0),
+    };
+    const mergedBest = (() => {
+      const a = remoteStats.bestLapSec;
+      const b = cached?.stats.bestLapSec ?? 0;
+      if (a > 0 && b > 0) return Math.min(a, b);
+      return a > 0 ? a : b;
+    })();
+
     const profile: UserProfile = {
       uid,
       name: raw.name,
       nameLower: raw.nameLower || raw.name.toLowerCase(),
       avatarId: raw.avatarId || SOCIAL_CONFIG.defaultAvatarId,
       bannerId: raw.bannerId || SOCIAL_CONFIG.defaultBannerId,
-      selectedCarId: raw.selectedCarId || SOCIAL_CONFIG.defaultCarId,
-      friendCode: raw.friendCode || '',
+      selectedCarId: raw.selectedCarId || cached?.selectedCarId || SOCIAL_CONFIG.defaultCarId,
       stats: {
-        totalRaces: Number(raw.stats?.totalRaces ?? 0),
-        wins: Number(raw.stats?.wins ?? 0),
-        bestLapSec: Number(raw.stats?.bestLapSec ?? 0),
+        totalRaces: Math.max(remoteStats.totalRaces, cached?.stats.totalRaces ?? 0),
+        wins: Math.max(remoteStats.wins, cached?.stats.wins ?? 0),
+        bestLapSec: mergedBest,
       },
       createdAt: Number(raw.createdAt ?? 0),
       updatedAt: Number(raw.updatedAt ?? 0),
     };
-    // Backfill friendCode once for legacy accounts if missing
-    if (!profile.friendCode) {
-      profile.friendCode = await this.allocateFriendCode(uid);
-      await withTimeout(
-        update(ref(db), {
-          [`users/${uid}/friendCode`]: profile.friendCode,
-          [`publicProfiles/${uid}/friendCode`]: profile.friendCode,
-        }),
-        OP_TIMEOUT_MS,
-        'Saving friend code'
-      ).catch(() => undefined);
-    }
     this.current = profile;
+    writeCachedProfile(profile);
     return profile;
   }
 
-  public async isUsernameAvailable(rawName: string, currentUid?: string): Promise<{ ok: boolean; clean: string; error?: string }> {
+  private async syncProfileToDb(profile: UserProfile): Promise<void> {
+    const db = this.getDb();
+    const uid = profile.uid;
+    const publicCard: PublicProfile = {
+      uid,
+      name: profile.name,
+      nameLower: profile.nameLower,
+      avatarId: profile.avatarId,
+      bannerId: profile.bannerId,
+      selectedCarId: profile.selectedCarId,
+    };
+    await withTimeout(
+      update(ref(db), {
+        [`users/${uid}`]: { ...profile, createdAt: profile.createdAt || serverTimestamp(), updatedAt: serverTimestamp() },
+        [`publicProfiles/${uid}`]: publicCard,
+        [`usernames/${profile.nameLower}`]: uid,
+      }),
+      OP_TIMEOUT_MS,
+      'Syncing profile'
+    );
+  }
+
+  public async isUsernameAvailable(
+    rawName: string,
+    currentUid?: string
+  ): Promise<{ ok: boolean; clean: string; error?: string }> {
     const check = validateProfileName(rawName);
     if (!check.ok) return check;
     const db = this.getDb();
@@ -139,75 +217,77 @@ export class ProfileService {
     }
   }
 
-  private async allocateFriendCode(uid: string): Promise<string> {
-    const db = this.getDb();
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const code = generateFriendCode();
-      const snap = await withTimeout(get(ref(db, `friendCodes/${code}`)), OP_TIMEOUT_MS, 'Allocating friend code');
-      if (!snap.exists() || snap.val() === uid) return code;
-    }
-    throw new Error('Could not generate a unique friend code. Please try again.');
-  }
-
   public async createProfile(
     uid: string,
     rawName: string,
     avatarId: string,
     bannerId: string
   ): Promise<UserProfile> {
-    const avail = await this.isUsernameAvailable(rawName, uid);
-    if (!avail.ok) throw new Error(avail.error || 'Invalid profile name.');
+    const check = validateProfileName(rawName);
+    if (!check.ok) throw new Error(check.error || 'Invalid profile name.');
 
-    const db = this.getDb();
-    const nameLower = avail.clean.toLowerCase();
-    const friendCode = await this.allocateFriendCode(uid);
+    const nameLower = check.clean.toLowerCase();
     const now = Date.now();
-    const selectedCarId = SOCIAL_CONFIG.defaultCarId;
+    const selectedCarId = this.current?.selectedCarId || SOCIAL_CONFIG.defaultCarId;
+    const stats: ProfileStats = this.current?.stats ?? { totalRaces: 0, wins: 0, bestLapSec: 0 };
 
-    const profile: UserProfile = {
-      uid,
-      name: avail.clean,
+    // When online with an anonymous UID, check uniqueness and save atomically in RTDB
+    if (uid) {
+      const avail = await this.isUsernameAvailable(rawName, uid);
+      if (!avail.ok) throw new Error(avail.error || 'Invalid profile name.');
+      const db = this.getDb();
+      const profile: UserProfile = {
+        uid,
+        name: avail.clean,
+        nameLower,
+        avatarId,
+        bannerId,
+        selectedCarId,
+        stats,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const publicCard: PublicProfile = {
+        uid,
+        name: avail.clean,
+        nameLower,
+        avatarId,
+        bannerId,
+        selectedCarId,
+      };
+      try {
+        await withTimeout(
+          update(ref(db), {
+            [`users/${uid}`]: { ...profile, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+            [`publicProfiles/${uid}`]: publicCard,
+            [`usernames/${nameLower}`]: uid,
+          }),
+          OP_TIMEOUT_MS,
+          'Creating profile'
+        );
+      } catch (err) {
+        throw new Error(formatRtdbError(err, 'Could not save profile'));
+      }
+      this.current = profile;
+      writeCachedProfile(profile);
+      return profile;
+    }
+
+    // Offline fallback: persist locally in localStorage so player can keep racing
+    const localProfile: UserProfile = {
+      uid: '',
+      name: check.clean,
       nameLower,
       avatarId,
       bannerId,
       selectedCarId,
-      friendCode,
-      stats: { totalRaces: 0, wins: 0, bestLapSec: 0 },
+      stats,
       createdAt: now,
       updatedAt: now,
     };
-
-    const publicCard: PublicProfile = {
-      uid,
-      name: avail.clean,
-      nameLower,
-      avatarId,
-      bannerId,
-      selectedCarId,
-      friendCode,
-      online: true,
-      lastSeen: now,
-      roomCode: '',
-      roomStatus: '',
-    };
-
-    try {
-      await withTimeout(
-        update(ref(db), {
-          [`users/${uid}`]: { ...profile, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
-          [`publicProfiles/${uid}`]: { ...publicCard, lastSeen: serverTimestamp() },
-          [`usernames/${nameLower}`]: uid,
-          [`friendCodes/${friendCode}`]: uid,
-        }),
-        OP_TIMEOUT_MS,
-        'Creating profile'
-      );
-    } catch (err) {
-      throw new Error(formatRtdbError(err, 'Could not save profile'));
-    }
-
-    this.current = profile;
-    return profile;
+    this.current = localProfile;
+    writeCachedProfile(localProfile);
+    return localProfile;
   }
 
   public async updateProfile(
@@ -219,44 +299,47 @@ export class ProfileService {
     const uid = this.current.uid;
     const oldLower = this.current.nameLower;
 
-    const avail = await this.isUsernameAvailable(rawName, uid);
-    if (!avail.ok) throw new Error(avail.error || 'Invalid profile name.');
+    const check = validateProfileName(rawName);
+    if (!check.ok) throw new Error(check.error || 'Invalid profile name.');
 
-    const newLower = avail.clean.toLowerCase();
-    const db = this.getDb();
+    const newLower = check.clean.toLowerCase();
 
-    const patch: Record<string, unknown> = {
-      [`users/${uid}/name`]: avail.clean,
-      [`users/${uid}/nameLower`]: newLower,
-      [`users/${uid}/avatarId`]: avatarId,
-      [`users/${uid}/bannerId`]: bannerId,
-      [`users/${uid}/updatedAt`]: serverTimestamp(),
-      [`publicProfiles/${uid}/name`]: avail.clean,
-      [`publicProfiles/${uid}/nameLower`]: newLower,
-      [`publicProfiles/${uid}/avatarId`]: avatarId,
-      [`publicProfiles/${uid}/bannerId`]: bannerId,
-      [`publicProfiles/${uid}/lastSeen`]: serverTimestamp(),
-    };
+    if (uid) {
+      const avail = await this.isUsernameAvailable(rawName, uid);
+      if (!avail.ok) throw new Error(avail.error || 'Invalid profile name.');
 
-    if (newLower !== oldLower) {
-      patch[`usernames/${newLower}`] = uid;
-      patch[`usernames/${oldLower}`] = null;
-    }
-
-    try {
-      await withTimeout(update(ref(db), patch), OP_TIMEOUT_MS, 'Updating profile');
-    } catch (err) {
-      throw new Error(formatRtdbError(err, 'Could not update profile'));
+      const db = this.getDb();
+      const patch: Record<string, unknown> = {
+        [`users/${uid}/name`]: avail.clean,
+        [`users/${uid}/nameLower`]: newLower,
+        [`users/${uid}/avatarId`]: avatarId,
+        [`users/${uid}/bannerId`]: bannerId,
+        [`users/${uid}/updatedAt`]: serverTimestamp(),
+        [`publicProfiles/${uid}/name`]: avail.clean,
+        [`publicProfiles/${uid}/nameLower`]: newLower,
+        [`publicProfiles/${uid}/avatarId`]: avatarId,
+        [`publicProfiles/${uid}/bannerId`]: bannerId,
+      };
+      if (newLower !== oldLower) {
+        patch[`usernames/${newLower}`] = uid;
+        patch[`usernames/${oldLower}`] = null;
+      }
+      try {
+        await withTimeout(update(ref(db), patch), OP_TIMEOUT_MS, 'Updating profile');
+      } catch (err) {
+        throw new Error(formatRtdbError(err, 'Could not update profile'));
+      }
     }
 
     this.current = {
       ...this.current,
-      name: avail.clean,
+      name: check.clean,
       nameLower: newLower,
       avatarId,
       bannerId,
       updatedAt: Date.now(),
     };
+    writeCachedProfile(this.current);
     return this.current;
   }
 
@@ -264,6 +347,8 @@ export class ProfileService {
     if (!this.current) return;
     const uid = this.current.uid;
     this.current = { ...this.current, selectedCarId: carId, updatedAt: Date.now() };
+    writeCachedProfile(this.current);
+    if (!uid) return;
     const db = this.getDb();
     try {
       await withTimeout(
@@ -276,16 +361,29 @@ export class ProfileService {
         'Saving selected car'
       );
     } catch (err) {
-      console.warn('[Profile] Could not persist selected car:', formatRtdbError(err, 'save failed'));
+      console.warn('[Profile] Could not persist selected car remotely:', formatRtdbError(err, 'save failed'));
     }
   }
 
   public async recordRaceResult(result: { won: boolean; lapSec: number }): Promise<ProfileStats | null> {
-    if (!this.current) return null;
-    const uid = this.current.uid;
-    const db = this.getDb();
     const cleanLap = Number.isFinite(result.lapSec) && result.lapSec > 5 ? Number(result.lapSec.toFixed(3)) : 0;
 
+    // Always update local cache immediately so offline races are counted
+    if (this.current) {
+      const s = this.current.stats;
+      const nextLocal: ProfileStats = {
+        totalRaces: s.totalRaces + 1,
+        wins: s.wins + (result.won ? 1 : 0),
+        bestLapSec: cleanLap > 0 && (s.bestLapSec <= 0 || cleanLap < s.bestLapSec) ? cleanLap : s.bestLapSec,
+      };
+      this.current = { ...this.current, stats: nextLocal, updatedAt: Date.now() };
+      writeCachedProfile(this.current);
+    }
+
+    if (!this.current?.uid) return this.current?.stats ?? null;
+
+    const uid = this.current.uid;
+    const db = this.getDb();
     try {
       const tx = await withTimeout(
         runTransaction(ref(db, `users/${uid}/stats`), (prev: Partial<ProfileStats> | null) => {
@@ -299,19 +397,14 @@ export class ProfileService {
         'Updating race stats'
       );
       const updated = tx.snapshot.val() as ProfileStats;
-      this.current = { ...this.current, stats: updated };
+      if (this.current) {
+        this.current = { ...this.current, stats: updated };
+        writeCachedProfile(this.current);
+      }
       return updated;
     } catch (err) {
-      console.warn('[Profile] Could not update race stats:', formatRtdbError(err, 'stats update failed'));
-      // Update locally so the UI still reflects the race
-      const s = this.current.stats;
-      const next: ProfileStats = {
-        totalRaces: s.totalRaces + 1,
-        wins: s.wins + (result.won ? 1 : 0),
-        bestLapSec: cleanLap > 0 && (s.bestLapSec <= 0 || cleanLap < s.bestLapSec) ? cleanLap : s.bestLapSec,
-      };
-      this.current = { ...this.current, stats: next };
-      return next;
+      console.warn('[Profile] Could not update race stats remotely:', formatRtdbError(err, 'stats update failed'));
+      return this.current?.stats ?? null;
     }
   }
 }
@@ -319,7 +412,6 @@ export class ProfileService {
 export interface ProfileUICallbacks {
   onCompleteSetup: (name: string, avatarId: string, bannerId: string) => Promise<void>;
   onSaveProfile: (name: string, avatarId: string, bannerId: string) => Promise<void>;
-  onSignOut: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -340,7 +432,6 @@ export class ProfileUI {
   private pageBanner: HTMLElement;
   private pageAvatar: HTMLElement;
   private pageNameDisplay: HTMLElement;
-  private pageFriendCode: HTMLElement;
   private pageRacesEl: HTMLElement;
   private pageWinsEl: HTMLElement;
   private pageBestEl: HTMLElement;
@@ -350,12 +441,10 @@ export class ProfileUI {
   private pageErrorEl: HTMLElement;
   private pageSuccessEl: HTMLElement;
   private pageSaveBtn: HTMLButtonElement;
-  private pageCopyBtn: HTMLButtonElement;
 
   private selectedAvatarId: string = SOCIAL_CONFIG.defaultAvatarId;
   private selectedBannerId: string = SOCIAL_CONFIG.defaultBannerId;
   private busy = false;
-  private currentFriendCode = '';
 
   constructor(parent: HTMLElement, cb: ProfileUICallbacks) {
     this.cb = cb;
@@ -427,10 +516,7 @@ export class ProfileUI {
             <div id="profile-hero-avatar"></div>
             <div class="sr-hero-text">
               <strong id="profile-hero-name">DRIVER</strong>
-              <span class="sr-friendcode-row">
-                Code: <code id="profile-friend-code">------</code>
-                <button type="button" class="sr-mini-btn" id="btn-profile-copy-code">COPY</button>
-              </span>
+              <span>Skyline Rush Driver</span>
             </div>
           </div>
 
@@ -460,7 +546,6 @@ export class ProfileUI {
 
           <div class="modal-actions">
             <button type="button" class="cta-btn" id="btn-profile-save"><span>SAVE CHANGES</span></button>
-            <button type="button" class="secondary-btn sr-danger-btn" id="btn-profile-signout"><span>SIGN OUT</span></button>
           </div>
         </div>
       </section>
@@ -482,7 +567,6 @@ export class ProfileUI {
     this.pageBanner = wrap.querySelector('#profile-hero-banner')!;
     this.pageAvatar = wrap.querySelector('#profile-hero-avatar')!;
     this.pageNameDisplay = wrap.querySelector('#profile-hero-name')!;
-    this.pageFriendCode = wrap.querySelector('#profile-friend-code')!;
     this.pageRacesEl = wrap.querySelector('#profile-stat-races')!;
     this.pageWinsEl = wrap.querySelector('#profile-stat-wins')!;
     this.pageBestEl = wrap.querySelector('#profile-stat-best')!;
@@ -492,7 +576,6 @@ export class ProfileUI {
     this.pageErrorEl = wrap.querySelector('#profile-error')!;
     this.pageSuccessEl = wrap.querySelector('#profile-success')!;
     this.pageSaveBtn = wrap.querySelector('#btn-profile-save')!;
-    this.pageCopyBtn = wrap.querySelector('#btn-profile-copy-code')!;
 
     this.bindEvents();
     this.syncSelectors();
@@ -529,18 +612,6 @@ export class ProfileUI {
     this.pageEl.querySelector('#btn-profile-close')!.addEventListener('click', () => {
       this.hideAll();
       this.cb.onClose();
-    });
-    this.pageEl.querySelector('#btn-profile-signout')!.addEventListener('click', () => {
-      if (this.busy) return;
-      void this.cb.onSignOut();
-    });
-    this.pageCopyBtn.addEventListener('click', () => {
-      if (!this.currentFriendCode) return;
-      void navigator.clipboard?.writeText(this.currentFriendCode).catch(() => undefined);
-      this.pageCopyBtn.textContent = 'COPIED';
-      window.setTimeout(() => {
-        this.pageCopyBtn.textContent = 'COPY';
-      }, 1400);
     });
   }
 
@@ -621,12 +692,10 @@ export class ProfileUI {
   }
 
   public showProfile(profile: UserProfile): void {
-    this.currentFriendCode = profile.friendCode;
     this.selectedAvatarId = profile.avatarId;
     this.selectedBannerId = profile.bannerId;
     this.pageNameInput.value = profile.name;
     this.pageNameDisplay.textContent = profile.name;
-    this.pageFriendCode.textContent = profile.friendCode || '------';
     this.pageRacesEl.textContent = String(profile.stats.totalRaces);
     this.pageWinsEl.textContent = String(profile.stats.wins);
     this.pageBestEl.textContent = formatLapTime(profile.stats.bestLapSec);

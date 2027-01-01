@@ -31,7 +31,7 @@ import {
   getFirebaseServices,
   getMissingFirebaseEnvKeys,
   readFirebaseConfig,
-  waitForAuthState,
+  ensureAnonymousUser,
   withTimeout,
 } from './auth';
 import { SOCIAL_CONFIG } from './socialConfig';
@@ -200,7 +200,6 @@ export interface NetworkCallbacks {
   onRematch: () => void;
   onRoomClosed: () => void;
   onRoomError?: (message: string) => void;
-  onRoomPresence?: (roomCode: string, roomStatus: string) => void;
 }
 
 interface BufferedState {
@@ -448,13 +447,10 @@ export class NetworkManager {
       );
     }
 
-    // Use the signed-in Google user (session restored via waitForAuthState)
-    const user = await waitForAuthState(this.auth, NETWORK_CONFIG.authTimeoutMs).catch((err) => {
+    // Silently restore or create a persisted Firebase anonymous session
+    const user = await ensureAnonymousUser(NETWORK_CONFIG.authTimeoutMs).catch((err) => {
       throw new NetworkError('auth_failed', formatAuthError(err));
     });
-    if (!user?.uid) {
-      throw new NetworkError('auth_failed', 'Please sign in with Google before entering multiplayer.');
-    }
     this.uid = user.uid;
   }
 
@@ -556,7 +552,6 @@ export class NetworkManager {
     this.lastRematchToken = 0;
     this.attachRoomListeners(code);
     this.setupPresence(code);
-    this.callbacks.onRoomPresence?.(code, meta.status);
     return this.getCurrentSnapshot()!;
   }
 
@@ -665,7 +660,6 @@ export class NetworkManager {
     this.lastRematchToken = meta.rematchToken ?? 0;
     this.attachRoomListeners(code);
     this.setupPresence(code);
-    this.callbacks.onRoomPresence?.(code, meta.status);
     return this.getCurrentSnapshot()!;
   }
 
@@ -723,20 +717,15 @@ export class NetworkManager {
             this.remoteBuffers.clear();
             this.cleanupRoomListeners();
             this.stopTimers();
-            this.callbacks.onRoomPresence?.('', '');
             this.callbacks.onRoomClosed();
           }
           return;
         }
         const nextMeta = snap.val() as RoomMeta;
-        const prevStatus = this.roomMeta?.status;
         const nextToken = nextMeta.rematchToken || 0;
         const rematchChanged = nextToken > 0 && nextToken !== this.lastRematchToken;
         this.lastRematchToken = nextToken;
         this.roomMeta = nextMeta;
-        if (this.roomCode && nextMeta.status !== prevStatus) {
-          this.callbacks.onRoomPresence?.(this.roomCode, nextMeta.status);
-        }
 
         if (rematchChanged) {
           // Each client resets its own player node so security rules remain strict
@@ -1037,7 +1026,6 @@ export class NetworkManager {
     this.lastPlayerRecvLocalMs.clear();
     this.cleanupRoomListeners();
     this.stopTimers();
-    if (code) this.callbacks.onRoomPresence?.('', '');
 
     if (!db || !code || !myUid) return;
 

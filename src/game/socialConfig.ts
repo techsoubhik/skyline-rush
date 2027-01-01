@@ -8,15 +8,6 @@ export const SOCIAL_CONFIG = {
   usernameMinLen: 3,
   usernameMaxLen: 16,
   usernameRegex: /^[A-Za-z0-9_]+$/,
-  /** Short friend code (excludes confusing 0, O, 1, I). */
-  friendCodeLength: 6,
-  friendCodeAlphabet: 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789',
-  /** How long a room invite stays valid (ms). */
-  inviteTtlMs: 90_000,
-  /** Presence heartbeat (ms) while signed in. */
-  presenceHeartbeatMs: 30_000,
-  /** Consider a user offline if lastSeen is older than this when online flag looks stale. */
-  offlineStaleMs: 120_000,
   /** Default profile selections for first-time setup. */
   defaultAvatarId: 'helmet',
   defaultBannerId: 'sunset_grid',
@@ -264,22 +255,6 @@ export function validateProfileName(raw: string): { ok: boolean; clean: string; 
     return { ok: false, clean, error: 'Use only letters, numbers, and underscore (_).' };
   }
   return { ok: true, clean };
-}
-
-export function generateFriendCode(): string {
-  const alpha = SOCIAL_CONFIG.friendCodeAlphabet;
-  let out = '';
-  for (let i = 0; i < SOCIAL_CONFIG.friendCodeLength; i++) {
-    out += alpha[Math.floor(Math.random() * alpha.length)];
-  }
-  return out;
-}
-
-export function sanitizeFriendCode(raw: string): string {
-  return raw
-    .toUpperCase()
-    .replace(/[^ABCDEFGHJKLMNPQRSTUVWXYZ23456789]/g, '')
-    .slice(0, SOCIAL_CONFIG.friendCodeLength);
 }
 
 export function getAvatarById(id: string | undefined): AvatarDef {

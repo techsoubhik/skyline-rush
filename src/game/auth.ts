@@ -1,20 +1,16 @@
 /**
- * Shared Firebase initialization + Google Sign-In module for Skyline Rush.
+ * Shared Firebase initialization + Anonymous Auth module for Skyline Rush.
  * Owns the single FirebaseApp, Auth, and Realtime Database instances used by
- * profile.ts, friends.ts, and network.ts.
+ * profile.ts and network.ts. Opens directly into the game with no login screen.
  */
 
 import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
-  GoogleAuthProvider,
   browserLocalPersistence,
   getAuth,
-  getRedirectResult,
   onAuthStateChanged,
   setPersistence,
-  signInWithPopup,
-  signInWithRedirect,
-  signOut,
+  signInAnonymously,
   type Auth,
   type User,
 } from 'firebase/auth';
@@ -36,14 +32,8 @@ const DEFAULT_FIREBASE_CONFIG = {
 } as const;
 
 export const AUTH_CONFIG = {
-  /** Timeout for initial auth state resolution / popup fallback checks. */
+  /** Timeout for initial auth state resolution and anonymous sign-in. */
   authTimeoutMs: 12_000,
-  /** Popup error codes that should fall back to redirect sign-in on mobile/WebView. */
-  redirectFallbackCodes: [
-    'auth/popup-blocked',
-    'auth/operation-not-supported-in-this-environment',
-    'auth/web-storage-unsupported',
-  ],
 } as const;
 
 let warnedDatabaseUrlAlias = false;
@@ -58,7 +48,6 @@ export interface FirebaseServices {
 }
 
 let cachedServices: FirebaseServices | null = null;
-let googleProvider: GoogleAuthProvider | null = null;
 let persistenceReady = false;
 
 function getRawFirebaseEnv() {
@@ -193,19 +182,10 @@ export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: st
 }
 
 export function formatAuthError(err: unknown): string {
-  const { code, message } = getFirebaseErrorDetails(err, 'Google sign-in failed');
+  const { code, message } = getFirebaseErrorDetails(err, 'Anonymous sign-in failed');
   console.error('[Firebase Auth]', { code, message, err });
-  if (code === 'auth/popup-blocked') {
-    return 'Popup was blocked by your browser. Switching to redirect sign-in…';
-  }
-  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-    return 'Sign-in window was closed. Tap Sign in with Google to try again.';
-  }
-  if (code === 'auth/unauthorized-domain') {
-    return `Domain "${typeof window !== 'undefined' ? window.location.hostname : ''}" is not authorized in Firebase Console → Authentication → Settings → Authorized domains.`;
-  }
   if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
-    return 'Google Sign-In is not enabled. Turn it on in Firebase Console → Authentication → Sign-in method → Google.';
+    return 'Anonymous Sign-In is disabled. Enable it in Firebase Console → Authentication → Sign-in method → Anonymous.';
   }
   if (code === 'auth/invalid-api-key') {
     return 'Invalid Firebase API key. Check VITE_FIREBASE_API_KEY and redeploy.';
@@ -244,21 +224,12 @@ export function getFirebaseServices(): FirebaseServices {
   return cachedServices;
 }
 
-export function getGoogleProvider(): GoogleAuthProvider {
-  if (!googleProvider) {
-    googleProvider = new GoogleAuthProvider();
-    googleProvider.setCustomParameters({ prompt: 'select_account' });
-  }
-  return googleProvider;
-}
-
 async function ensurePersistence(auth: Auth): Promise<void> {
   if (persistenceReady) return;
   persistenceReady = true;
   try {
     await setPersistence(auth, browserLocalPersistence);
   } catch (err) {
-    // Some strict private-browsing modes reject local persistence; continue with default
     console.warn('[Firebase Auth] Local persistence unavailable:', err);
   }
 }
@@ -298,203 +269,19 @@ export function waitForAuthState(auth: Auth, timeoutMs: number = AUTH_CONFIG.aut
   });
 }
 
-export interface AuthServiceCallbacks {
-  onSignedIn: (user: User) => void;
-  onSignedOut: () => void;
-  onError?: (msg: string) => void;
-}
-
-export class AuthService {
-  private services: FirebaseServices | null = null;
-  private unsub: (() => void) | null = null;
-  private cb: AuthServiceCallbacks;
-  public currentUser: User | null = null;
-  public readonly isConfigured: boolean;
-
-  constructor(cb: AuthServiceCallbacks) {
-    this.cb = cb;
-    this.isConfigured = readFirebaseConfig() !== null;
-  }
-
-  public async init(): Promise<void> {
-    try {
-      this.services = getFirebaseServices();
-    } catch (err) {
-      this.cb.onError?.(formatAuthError(err));
-      this.cb.onSignedOut();
-      return;
-    }
-
-    const { auth } = this.services;
-    await ensurePersistence(auth);
-
-    // Check redirect result if returning from mobile Google sign-in redirect
-    try {
-      const res = await getRedirectResult(auth);
-      if (res?.user) {
-        this.currentUser = res.user;
-      }
-    } catch (err) {
-      this.cb.onError?.(formatAuthError(err));
-    }
-
-    if (this.unsub) this.unsub();
-    this.unsub = onAuthStateChanged(auth, (user) => {
-      this.currentUser = user;
-      if (user) {
-        this.cb.onSignedIn(user);
-      } else {
-        this.cb.onSignedOut();
-      }
-    });
-  }
-
-  public async signInWithGoogle(preferRedirect = false): Promise<'signed_in' | 'redirecting'> {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      throw new Error('You appear to be offline. Reconnect to the internet and try again.');
-    }
-    if (!this.services) {
-      this.services = getFirebaseServices();
-    }
-    const { auth } = this.services;
-    await ensurePersistence(auth);
-    const provider = getGoogleProvider();
-
-    if (preferRedirect) {
-      await signInWithRedirect(auth, provider);
-      return 'redirecting';
-    }
-
-    try {
-      const cred = await signInWithPopup(auth, provider);
-      this.currentUser = cred.user;
-      return 'signed_in';
-    } catch (err) {
-      const { code } = getFirebaseErrorDetails(err, 'Google sign-in failed');
-      if ((AUTH_CONFIG.redirectFallbackCodes as readonly string[]).includes(code)) {
-        try {
-          await signInWithRedirect(auth, provider);
-          return 'redirecting';
-        } catch (redirErr) {
-          throw new Error(formatAuthError(redirErr));
-        }
-      }
-      throw new Error(formatAuthError(err));
-    }
-  }
-
-  public async signOut(): Promise<void> {
-    if (!this.services) return;
-    await signOut(this.services.auth);
-    this.currentUser = null;
-  }
-
-  public dispose(): void {
-    this.unsub?.();
-    this.unsub = null;
-  }
-}
-
 /**
- * Full-screen Google Sign-In overlay shown on game open before entering the menu.
+ * Ensures there is a persisted Firebase anonymous user (restoring any cached session first).
  */
-export class AuthScreenUI {
-  private el: HTMLElement;
-  private statusEl: HTMLElement;
-  private errorEl: HTMLElement;
-  private googleBtn: HTMLButtonElement;
-  private redirectBtn: HTMLButtonElement;
-  private busy = false;
-  private onSignIn: (preferRedirect: boolean) => Promise<void>;
+export async function ensureAnonymousUser(timeoutMs: number = AUTH_CONFIG.authTimeoutMs): Promise<User> {
+  const { auth } = getFirebaseServices();
+  await ensurePersistence(auth);
 
-  constructor(parent: HTMLElement, onSignIn: (preferRedirect: boolean) => Promise<void>) {
-    this.onSignIn = onSignIn;
+  const existing = await waitForAuthState(auth, timeoutMs).catch(() => null);
+  if (existing?.uid) return existing;
 
-    this.el = document.createElement('section');
-    this.el.className = 'overlay overlay-center is-visible';
-    this.el.id = 'auth-overlay';
-    this.el.setAttribute('aria-label', 'Sign in to Skyline Rush');
-    this.el.innerHTML = `
-      <div class="modal-card auth-card">
-        <div class="brand-lockup auth-brand">
-          <span class="brand-kicker">Horizon Physics Edition</span>
-          <h1 class="brand-title">SKYLINE <span class="accent">RUSH</span></h1>
-        </div>
-        <p class="auth-copy">Sign in to save your profile, garage, stats, and race friends online.</p>
-        <div class="auth-status" id="auth-status" hidden>Checking saved session…</div>
-        <div class="mp-error" id="auth-error" role="alert" hidden></div>
-        <div class="modal-actions">
-          <button type="button" class="cta-btn auth-google-btn" id="btn-google-signin">
-            <span class="auth-google-inner">
-              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-                <path fill="#EA4335" d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.7-2.6C16.9 3.3 14.7 2.4 12 2.4 6.7 2.4 2.4 6.7 2.4 12s4.3 9.6 9.6 9.6c5.5 0 9.2-3.9 9.2-9.4 0-.6-.1-1.1-.2-1.6H12z"/>
-              </svg>
-              SIGN IN WITH GOOGLE
-            </span>
-          </button>
-          <button type="button" class="secondary-btn small-btn" id="btn-google-redirect" hidden>
-            <span>POPUP BLOCKED? USE REDIRECT</span>
-          </button>
-        </div>
-      </div>
-    `;
-    parent.appendChild(this.el);
-
-    this.statusEl = this.el.querySelector('#auth-status')!;
-    this.errorEl = this.el.querySelector('#auth-error')!;
-    this.googleBtn = this.el.querySelector('#btn-google-signin')!;
-    this.redirectBtn = this.el.querySelector('#btn-google-redirect')!;
-
-    this.googleBtn.addEventListener('click', () => {
-      if (this.busy) return;
-      void this.trigger(false);
-    });
-    this.redirectBtn.addEventListener('click', () => {
-      if (this.busy) return;
-      void this.trigger(true);
-    });
+  const cred = await withTimeout(signInAnonymously(auth), timeoutMs, 'Anonymous sign-in');
+  if (!cred.user?.uid) {
+    throw new Error('Anonymous sign-in returned no user UID.');
   }
-
-  private async trigger(preferRedirect: boolean): Promise<void> {
-    this.busy = true;
-    this.googleBtn.disabled = true;
-    this.redirectBtn.disabled = true;
-    this.setError('');
-    this.setStatus(preferRedirect ? 'Redirecting to Google…' : 'Opening Google sign-in…');
-    try {
-      await this.onSignIn(preferRedirect);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Sign-in failed. Please try again.';
-      this.setStatus('');
-      this.setError(msg);
-      this.redirectBtn.hidden = false;
-    } finally {
-      this.busy = false;
-      this.googleBtn.disabled = false;
-      this.redirectBtn.disabled = false;
-    }
-  }
-
-  public setChecking(checking: boolean): void {
-    this.googleBtn.disabled = checking;
-    this.setStatus(checking ? 'Checking saved session…' : '');
-  }
-
-  public setStatus(msg: string): void {
-    this.statusEl.textContent = msg;
-    this.statusEl.hidden = !msg;
-  }
-
-  public setError(msg: string): void {
-    this.errorEl.textContent = msg;
-    this.errorEl.hidden = !msg;
-  }
-
-  public show(): void {
-    this.el.classList.add('is-visible');
-  }
-
-  public hide(): void {
-    this.el.classList.remove('is-visible');
-  }
+  return cred.user;
 }
