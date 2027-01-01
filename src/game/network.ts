@@ -11,7 +11,7 @@
  */
 
 import { initializeApp, type FirebaseApp } from 'firebase/app';
-import { getAuth, signInAnonymously, type Auth } from 'firebase/auth';
+import { getAuth, onAuthStateChanged, signInAnonymously, type Auth, type User } from 'firebase/auth';
 import {
   get,
   getDatabase,
@@ -37,6 +37,12 @@ export const NETWORK_CONFIG = {
   disconnectTimeoutMs: 5000,
   /** Heartbeat interval (ms) to keep `lastSeen` fresh while in lobby or stationary. */
   heartbeatIntervalMs: 2500,
+  /** Maximum time (ms) to wait for Firebase Auth state or anonymous sign-in before failing loudly. */
+  authTimeoutMs: 10000,
+  /** Maximum time (ms) to wait for Realtime Database room create/join reads & writes. */
+  roomOpTimeoutMs: 10000,
+  /** Maximum time (ms) to wait for best-effort cleanup when leaving a previous room. */
+  leaveCleanupTimeoutMs: 3500,
   /** Lead time (ms) before server-synchronized countdown finishes (shows 3, 2, 1, GO!). */
   countdownLeadMs: 4200,
   /** Short shareable room code format (excludes confusing 0, O, 1, I). */
@@ -275,11 +281,21 @@ export function savePlayerColor(hex: string): void {
   }
 }
 
+let warnedDatabaseUrlAlias = false;
+
 function getRawFirebaseEnv() {
+  const primaryDbUrl = (import.meta.env.VITE_FIREBASE_DATABASE_URL ?? '').trim();
+  const aliasDbUrl = (import.meta.env.VITE_DATABASE_URL ?? '').trim();
+  if (!primaryDbUrl && aliasDbUrl && !warnedDatabaseUrlAlias) {
+    warnedDatabaseUrlAlias = true;
+    console.warn(
+      '[Firebase] Using VITE_DATABASE_URL fallback. Rename it to VITE_FIREBASE_DATABASE_URL in .env.local / Vercel for consistency.'
+    );
+  }
   return {
     apiKey: (import.meta.env.VITE_FIREBASE_API_KEY ?? '').trim(),
     authDomain: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN ?? '').trim(),
-    databaseURL: (import.meta.env.VITE_FIREBASE_DATABASE_URL ?? '').trim().replace(/\/+$/, ''),
+    databaseURL: (primaryDbUrl || aliasDbUrl).replace(/\/+$/, ''),
     projectId: (import.meta.env.VITE_FIREBASE_PROJECT_ID ?? '').trim(),
     storageBucket: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ?? '').trim(),
     messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ?? '').trim(),
@@ -294,7 +310,7 @@ export function getMissingFirebaseEnvKeys(): string[] {
   if (!raw.apiKey) missing.push('VITE_FIREBASE_API_KEY');
   if (!raw.databaseURL) {
     missing.push('VITE_FIREBASE_DATABASE_URL');
-  } else if (!/^https?:\/\/.+/.test(raw.databaseURL)) {
+  } else if (!/^https:\/\/.+/.test(raw.databaseURL)) {
     missing.push('VITE_FIREBASE_DATABASE_URL (must start with https://)');
   }
   if (!raw.projectId) missing.push('VITE_FIREBASE_PROJECT_ID');
@@ -317,12 +333,95 @@ function readFirebaseConfig() {
   };
 }
 
-function formatRtdbError(err: unknown, fallback: string): string {
-  const msg = err instanceof Error ? err.message : fallback;
-  if (/PERMISSION_DENIED/i.test(msg)) {
-    return 'Database permission denied. Publish database.rules.json in Firebase Realtime Database → Rules.';
+function getFirebaseErrorDetails(err: unknown, fallback: string): { code: string; message: string } {
+  const rawCode =
+    typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+  const message = err instanceof Error ? err.message : fallback;
+  return { code: rawCode || 'unknown', message };
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error(
+        `${label} timed out after ${Math.round(timeoutMs / 1000)}s. Check your internet connection, Firebase Realtime Database URL, and that the database is created & rules are published.`
+      ) as Error & { code?: string };
+      err.code = 'timeout';
+      reject(err);
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+function waitForAuthState(auth: Auth, timeoutMs: number): Promise<User | null> {
+  if (auth.currentUser) return Promise.resolve(auth.currentUser);
+  return new Promise<User | null>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      unsub();
+      const err = new Error(
+        `Firebase Auth state check timed out after ${Math.round(timeoutMs / 1000)}s. Check your network and VITE_FIREBASE_AUTH_DOMAIN.`
+      ) as Error & { code?: string };
+      err.code = 'auth/timeout';
+      reject(err);
+    }, timeoutMs);
+
+    const unsub = onAuthStateChanged(
+      auth,
+      (user) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unsub();
+        resolve(user);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unsub();
+        reject(err);
+      }
+    );
+  });
+}
+
+function formatAuthError(err: unknown): string {
+  const { code, message } = getFirebaseErrorDetails(err, 'Anonymous sign-in failed');
+  console.error('[Firebase Auth]', { code, message, err });
+  if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation' || /operation-not-allowed|admin-restricted/i.test(message)) {
+    return 'Anonymous Sign-In is disabled (auth/operation-not-allowed). Enable it in Firebase Console → Authentication → Sign-in method.';
   }
-  return msg;
+  if (code === 'auth/invalid-api-key' || /invalid-api-key/i.test(message)) {
+    return 'Invalid Firebase API key (auth/invalid-api-key). Check VITE_FIREBASE_API_KEY in Vercel and redeploy.';
+  }
+  if (code === 'auth/network-request-failed' || code === 'auth/timeout') {
+    return `Could not reach Firebase Auth (${code}). Check your connection and VITE_FIREBASE_AUTH_DOMAIN.`;
+  }
+  return `Sign-in failed (${code}): ${message}`;
+}
+
+function formatRtdbError(err: unknown, fallback: string): string {
+  const { code, message } = getFirebaseErrorDetails(err, fallback);
+  console.error('[Firebase RTDB]', { code, message, err });
+  if (code === 'PERMISSION_DENIED' || /PERMISSION_DENIED/i.test(message)) {
+    return 'Database permission denied (PERMISSION_DENIED). Publish database.rules.json in Firebase Console → Realtime Database → Rules.';
+  }
+  if (code === 'timeout') {
+    return message;
+  }
+  return code !== 'unknown' ? `${fallback} (${code}): ${message}` : message;
 }
 
 /**
@@ -443,16 +542,30 @@ export class NetworkManager {
     const missing = getMissingFirebaseEnvKeys();
     const cfg = readFirebaseConfig();
     if (!cfg || missing.length > 0) {
-      throw new NetworkError(
-        'not_configured',
-        `Firebase config missing: ${missing.join(', ')}. Add them in .env.local or Vercel Environment Variables and redeploy.`
-      );
+      const message = `Firebase config missing or invalid: ${missing.join(', ')}. Add them in .env.local or Vercel Environment Variables (Production & Preview) and redeploy.`;
+      console.error('[Firebase Config]', { missing, hasConfig: Boolean(cfg) });
+      throw new NetworkError('not_configured', message);
     }
 
-    if (!this.app) {
-      this.app = initializeApp(cfg);
-      this.auth = getAuth(this.app);
-      this.db = getDatabase(this.app, cfg.databaseURL);
+    if (!this.app || !this.auth || !this.db) {
+      try {
+        const app = initializeApp(cfg);
+        const auth = getAuth(app);
+        const db = getDatabase(app, cfg.databaseURL);
+        this.app = app;
+        this.auth = auth;
+        this.db = db;
+      } catch (err) {
+        const { code, message } = getFirebaseErrorDetails(err, 'Firebase initialization failed');
+        console.error('[Firebase Init]', { code, message, databaseURL: cfg.databaseURL, err });
+        this.app = null;
+        this.auth = null;
+        this.db = null;
+        throw new NetworkError(
+          'not_configured',
+          `Firebase initialization failed (${code}): ${message}. Verify VITE_FIREBASE_DATABASE_URL and Firebase keys.`
+        );
+      }
 
       // Server clock offset & connection state listeners (attached once)
       this.globalUnsubs.push(
@@ -479,22 +592,29 @@ export class NetworkManager {
       );
     }
 
-    if (this.uid) return;
-    if (this.auth?.currentUser?.uid) {
-      this.uid = this.auth.currentUser.uid;
+    // Wait for Firebase Auth to restore any persisted session before signing in anonymously
+    const existingUser = await waitForAuthState(this.auth, NETWORK_CONFIG.authTimeoutMs).catch((err) => {
+      throw new NetworkError('auth_failed', formatAuthError(err));
+    });
+    if (existingUser?.uid) {
+      this.uid = existingUser.uid;
       return;
     }
+
+    if (this.uid && this.auth.currentUser?.uid === this.uid) return;
+
     try {
-      const cred = await signInAnonymously(this.auth!);
+      const cred = await withTimeout(
+        signInAnonymously(this.auth),
+        NETWORK_CONFIG.authTimeoutMs,
+        'Anonymous sign-in'
+      );
+      if (!cred.user?.uid) {
+        throw new Error('Anonymous sign-in returned no user UID.');
+      }
       this.uid = cred.user.uid;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Anonymous sign-in failed';
-      throw new NetworkError(
-        'auth_failed',
-        /operation-not-allowed|admin-restricted/i.test(msg)
-          ? 'Anonymous Sign-In is disabled. Enable it in Firebase Console → Authentication → Sign-in method.'
-          : `Sign-in failed: ${msg}`
-      );
+      throw new NetworkError('auth_failed', formatAuthError(err));
     }
   }
 
@@ -512,11 +632,15 @@ export class NetworkManager {
     savePlayerColor(carColor);
     const trackDef = MULTIPLAYER_TRACKS.find((t) => t.id === trackId) ?? MULTIPLAYER_TRACKS[0];
 
-    // Pick an unused 5-char room code
+    // Pick an unused 5-char room code (bail immediately on timeout or permission error)
     let code = generateRoomCode();
     try {
       for (let attempt = 0; attempt < 6; attempt++) {
-        const existing = await get(ref(db, `rooms/${code}/meta`));
+        const existing = await withTimeout(
+          get(ref(db, `rooms/${code}/meta`)),
+          NETWORK_CONFIG.roomOpTimeoutMs,
+          'Checking room code availability'
+        );
         if (!existing.exists()) break;
         code = generateRoomCode();
       }
@@ -553,18 +677,36 @@ export class NetworkManager {
     };
 
     try {
-      await set(ref(db, `rooms/${code}`), {
-        meta,
-        players: {
-          [this.uid]: playerNode,
-        },
-      });
+      await withTimeout(
+        set(ref(db, `rooms/${code}`), {
+          meta,
+          players: {
+            [this.uid]: playerNode,
+          },
+        }),
+        NETWORK_CONFIG.roomOpTimeoutMs,
+        'Creating room in Realtime Database'
+      );
     } catch (err) {
       throw new NetworkError('network_error', formatRtdbError(err, 'Could not create room'));
     }
 
     this.roomCode = code;
     this.roomMeta = meta;
+    this.roomPlayers.set(this.uid, {
+      uid: this.uid,
+      name: cleanName,
+      color: carColor,
+      colorHex: hexStringToNum(carColor),
+      ready: true,
+      joinedAt: now,
+      lastSeen: now,
+      slot: 0,
+      progress: { ...playerNode.progress },
+      disconnected: false,
+      isHost: true,
+    });
+    this.lastPlayerRecvLocalMs.set(this.uid, performance.now());
     this.lastRematchToken = 0;
     this.attachRoomListeners(code);
     this.setupPresence(code);
@@ -583,7 +725,11 @@ export class NetworkManager {
 
     let roomSnap;
     try {
-      roomSnap = await get(ref(db, `rooms/${code}`));
+      roomSnap = await withTimeout(
+        get(ref(db, `rooms/${code}`)),
+        NETWORK_CONFIG.roomOpTimeoutMs,
+        'Looking up room'
+      );
     } catch (err) {
       throw new NetworkError('network_error', formatRtdbError(err, 'Could not read room'));
     }
@@ -617,29 +763,48 @@ export class NetworkManager {
     const cleanName = savePlayerName(playerName);
     savePlayerColor(carColor);
     const now = this.getServerNow();
+    const progress = {
+      lap: 1,
+      cp: 0,
+      s: 0,
+      finished: false,
+      finishTimeMs: 0,
+    };
 
     try {
-      await set(ref(db, `rooms/${code}/players/${this.uid}`), {
-        name: cleanName,
-        color: carColor,
-        ready: false,
-        joinedAt: now,
-        lastSeen: now,
-        slot,
-        progress: {
-          lap: 1,
-          cp: 0,
-          s: 0,
-          finished: false,
-          finishTimeMs: 0,
-        },
-      });
+      await withTimeout(
+        set(ref(db, `rooms/${code}/players/${this.uid}`), {
+          name: cleanName,
+          color: carColor,
+          ready: false,
+          joinedAt: now,
+          lastSeen: now,
+          slot,
+          progress,
+        }),
+        NETWORK_CONFIG.roomOpTimeoutMs,
+        'Joining room'
+      );
     } catch (err) {
       throw new NetworkError('network_error', formatRtdbError(err, 'Could not join room'));
     }
 
     this.roomCode = code;
     this.roomMeta = meta;
+    this.roomPlayers.set(this.uid, {
+      uid: this.uid,
+      name: cleanName,
+      color: carColor,
+      colorHex: hexStringToNum(carColor),
+      ready: false,
+      joinedAt: now,
+      lastSeen: now,
+      slot,
+      progress: { ...progress },
+      disconnected: false,
+      isHost: meta.hostId === this.uid,
+    });
+    this.lastPlayerRecvLocalMs.set(this.uid, performance.now());
     this.lastRematchToken = meta.rematchToken ?? 0;
     this.attachRoomListeners(code);
     this.setupPresence(code);
@@ -813,6 +978,9 @@ export class NetworkManager {
 
         this.evaluateDisconnectsAndHost();
         this.emitRoomSnapshot();
+      },
+      (err) => {
+        this.callbacks.onRoomError?.(formatRtdbError(err, 'Player sync error'));
       })
     );
   }
@@ -992,16 +1160,17 @@ export class NetworkManager {
 
       if (others.length === 0) {
         // Delete empty room completely to keep free database tidy!
-        if (wasHost) {
-          await remove(ref(db, `rooms/${code}`));
-        } else {
-          await remove(myRef);
-        }
+        const op = wasHost ? remove(ref(db, `rooms/${code}`)) : remove(myRef);
+        await withTimeout(op, NETWORK_CONFIG.leaveCleanupTimeoutMs, 'Leaving room');
       } else {
         if (wasHost) {
-          await update(ref(db, `rooms/${code}/meta`), { hostId: others[0].uid });
+          await withTimeout(
+            update(ref(db, `rooms/${code}/meta`), { hostId: others[0].uid }),
+            NETWORK_CONFIG.leaveCleanupTimeoutMs,
+            'Transferring room host'
+          );
         }
-        await remove(myRef);
+        await withTimeout(remove(myRef), NETWORK_CONFIG.leaveCleanupTimeoutMs, 'Removing player from room');
       }
     } catch {
       // Best-effort cleanup when offline

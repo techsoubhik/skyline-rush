@@ -44,6 +44,7 @@ export class LobbyUI {
   private trackBtns: HTMLButtonElement[] = [];
   private codeInput: HTMLInputElement;
   private errorHomeEl: HTMLElement;
+  private errorCreateEl: HTMLElement;
   private errorJoinEl: HTMLElement;
   private errorRoomEl: HTMLElement;
   private connBannerEl: HTMLElement;
@@ -146,6 +147,8 @@ export class LobbyUI {
             <div class="mp-track-list">${trackButtonsHtml}</div>
           </div>
 
+          <div class="mp-error" id="mp-create-error" role="alert" hidden></div>
+
           <div class="modal-actions">
             <button type="button" class="cta-btn" id="mp-btn-create-confirm"><span>CREATE</span></button>
             <button type="button" class="secondary-btn" id="mp-btn-create-back"><span>BACK</span></button>
@@ -216,6 +219,7 @@ export class LobbyUI {
     this.trackBtns = Array.from(this.container.querySelectorAll('[data-track]'));
     this.codeInput = this.container.querySelector('#mp-code-input')!;
     this.errorHomeEl = this.container.querySelector('#mp-home-error')!;
+    this.errorCreateEl = this.container.querySelector('#mp-create-error')!;
     this.errorJoinEl = this.container.querySelector('#mp-join-error')!;
     this.errorRoomEl = this.container.querySelector('#mp-room-error')!;
     this.connBannerEl = this.container.querySelector('#mp-conn-banner')!;
@@ -282,6 +286,7 @@ export class LobbyUI {
       this.selectedName = savePlayerName(this.nameInput.value);
       this.nameInput.value = this.selectedName;
       this.hideError(this.errorHomeEl);
+      this.hideError(this.errorCreateEl);
       this.showScreen('create');
     });
 
@@ -298,8 +303,14 @@ export class LobbyUI {
       this.showScreen('hidden');
       this.cb.onBackToMenu();
     });
-    this.container.querySelector('#mp-btn-create-back')!.addEventListener('click', () => this.showScreen('home'));
-    this.container.querySelector('#mp-btn-join-back')!.addEventListener('click', () => this.showScreen('home'));
+    this.container.querySelector('#mp-btn-create-back')!.addEventListener('click', () => {
+      this.hideError(this.errorCreateEl);
+      this.showScreen('home');
+    });
+    this.container.querySelector('#mp-btn-join-back')!.addEventListener('click', () => {
+      this.hideError(this.errorJoinEl);
+      this.showScreen('home');
+    });
 
     this.createConfirmBtn.addEventListener('click', () => {
       if (this.busy) return;
@@ -345,32 +356,47 @@ export class LobbyUI {
     });
   }
 
+  private setButtonLabel(btn: HTMLButtonElement, label: string): void {
+    const span = btn.querySelector('span');
+    if (span) span.textContent = label;
+    else btn.textContent = label;
+  }
+
   private async handleCreate(): Promise<void> {
     this.busy = true;
     this.createConfirmBtn.disabled = true;
+    this.setButtonLabel(this.createConfirmBtn, 'CREATING...');
     this.hideError(this.errorHomeEl);
+    this.hideError(this.errorCreateEl);
     try {
       await this.cb.onCreateRoom(this.selectedMaxPlayers, this.selectedTrackId, this.selectedName, this.selectedColor);
     } catch (err) {
-      this.showScreen('home');
-      this.showError(this.errorHomeEl, this.formatError(err));
+      const message = this.formatError(err);
+      console.error('[Lobby] Create room failed:', err);
+      this.showScreen('create');
+      this.showError(this.errorCreateEl, message);
     } finally {
       this.busy = false;
       this.createConfirmBtn.disabled = false;
+      this.setButtonLabel(this.createConfirmBtn, 'CREATE');
     }
   }
 
   private async handleJoin(): Promise<void> {
     this.busy = true;
     this.joinConfirmBtn.disabled = true;
+    this.setButtonLabel(this.joinConfirmBtn, 'JOINING...');
     this.hideError(this.errorJoinEl);
     try {
       await this.cb.onJoinRoom(this.codeInput.value, this.selectedName, this.selectedColor);
     } catch (err) {
-      this.showError(this.errorJoinEl, this.formatError(err));
+      const message = this.formatError(err);
+      console.error('[Lobby] Join room failed:', err);
+      this.showError(this.errorJoinEl, message);
     } finally {
       this.busy = false;
       this.joinConfirmBtn.disabled = false;
+      this.setButtonLabel(this.joinConfirmBtn, 'JOIN');
     }
   }
 
