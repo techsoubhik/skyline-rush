@@ -10,11 +10,10 @@
  * - All tuning values live in `NETWORK_CONFIG` below.
  */
 
-import { initializeApp, type FirebaseApp } from 'firebase/app';
-import { getAuth, onAuthStateChanged, signInAnonymously, type Auth, type User } from 'firebase/auth';
+import type { FirebaseApp } from 'firebase/app';
+import type { Auth } from 'firebase/auth';
 import {
   get,
-  getDatabase,
   onDisconnect,
   onValue,
   ref,
@@ -25,6 +24,19 @@ import {
   type Database,
   type Unsubscribe,
 } from 'firebase/database';
+import {
+  formatAuthError,
+  formatRtdbError,
+  getFirebaseErrorDetails,
+  getFirebaseServices,
+  getMissingFirebaseEnvKeys,
+  readFirebaseConfig,
+  waitForAuthState,
+  withTimeout,
+} from './auth';
+import { SOCIAL_CONFIG } from './socialConfig';
+
+export { getMissingFirebaseEnvKeys };
 
 export const NETWORK_CONFIG = {
   /** State packets sent per second per player (10 Hz keeps Firebase Spark plan light). */
@@ -147,6 +159,8 @@ export interface PlayerProgress {
 export interface RoomPlayer {
   uid: string;
   name: string;
+  avatarId: string;
+  carId: string;
   color: string;
   colorHex: number;
   ready: boolean;
@@ -186,6 +200,7 @@ export interface NetworkCallbacks {
   onRematch: () => void;
   onRoomClosed: () => void;
   onRoomError?: (message: string) => void;
+  onRoomPresence?: (roomCode: string, roomStatus: string) => void;
 }
 
 interface BufferedState {
@@ -279,219 +294,6 @@ export function savePlayerColor(hex: string): void {
   } catch {
     // ignore storage errors
   }
-}
-
-/**
- * Public Firebase web client config fallback for `skyline-rush-game`.
- * Environment variables (`VITE_FIREBASE_*`) always override these values when set.
- */
-const DEFAULT_FIREBASE_CONFIG = {
-  apiKey: 'AIzaSyCmfIfEv4TOy2NV72bGVF-BWc55htun-0o',
-  authDomain: 'skyline-rush-game.firebaseapp.com',
-  databaseURL: 'https://skyline-rush-game-default-rtdb.asia-southeast1.firebasedatabase.app',
-  projectId: 'skyline-rush-game',
-  storageBucket: 'skyline-rush-game.firebasestorage.app',
-  messagingSenderId: '338310301956',
-  appId: '1:338310301956:web:f9b5b1d2d532c524526851',
-  measurementId: 'G-8MZ9SL8D3V',
-} as const;
-
-let warnedDatabaseUrlAlias = false;
-let warnedConfigFallbacks = false;
-let warnedHostTypos = false;
-
-function getRawFirebaseEnv() {
-  const rawApiKey = (import.meta.env.VITE_FIREBASE_API_KEY ?? '').trim();
-  const rawAuthDomain = (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN ?? '').trim();
-  const primaryDbUrl = (import.meta.env.VITE_FIREBASE_DATABASE_URL ?? '').trim();
-  const aliasDbUrl = (import.meta.env.VITE_DATABASE_URL ?? '').trim();
-  const rawProjectId = (import.meta.env.VITE_FIREBASE_PROJECT_ID ?? '').trim();
-  const rawStorageBucket = (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ?? '').trim();
-  const rawMessagingSenderId = (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ?? '').trim();
-  const rawAppId = (import.meta.env.VITE_FIREBASE_APP_ID ?? '').trim();
-  const rawMeasurementId = (import.meta.env.VITE_FIREBASE_MEASUREMENT_ID ?? '').trim();
-
-  if (!primaryDbUrl && aliasDbUrl && !warnedDatabaseUrlAlias) {
-    warnedDatabaseUrlAlias = true;
-    console.warn(
-      '[Firebase] Using VITE_DATABASE_URL fallback. Rename it to VITE_FIREBASE_DATABASE_URL in .env.local / Vercel for consistency.'
-    );
-  }
-
-  let authDomain = rawAuthDomain;
-  let databaseURL = (primaryDbUrl || aliasDbUrl).replace(/\/+$/, '');
-
-  // Catch and repair exact host typos observed in Vercel env vars so clients do not hang on DNS lookup
-  const typoNotes: string[] = [];
-  if (authDomain.includes('skyine-rush-game.')) {
-    authDomain = authDomain.replace('skyine-rush-game.', 'skyline-rush-game.');
-    typoNotes.push('VITE_FIREBASE_AUTH_DOMAIN ("skyine" → "skyline")');
-  }
-  if (databaseURL.includes('.asiasoutheast1.')) {
-    databaseURL = databaseURL.replace('.asiasoutheast1.', '.asia-southeast1.');
-    typoNotes.push('VITE_FIREBASE_DATABASE_URL ("asiasoutheast1" → "asia-southeast1")');
-  }
-  if (typoNotes.length > 0 && !warnedHostTypos) {
-    warnedHostTypos = true;
-    console.warn(
-      `[Firebase] Auto-corrected typo(s) in env vars: ${typoNotes.join(', ')}. Please update them in Vercel → Settings → Environment Variables.`
-    );
-  }
-
-  const fallbackUsed: string[] = [];
-  const pick = (val: string, fallback: string, key: string): string => {
-    if (val) return val;
-    fallbackUsed.push(key);
-    return fallback;
-  };
-
-  const resolved = {
-    apiKey: pick(rawApiKey, DEFAULT_FIREBASE_CONFIG.apiKey, 'VITE_FIREBASE_API_KEY'),
-    authDomain: pick(
-      authDomain || (rawProjectId ? `${rawProjectId}.firebaseapp.com` : ''),
-      DEFAULT_FIREBASE_CONFIG.authDomain,
-      'VITE_FIREBASE_AUTH_DOMAIN'
-    ),
-    databaseURL: pick(databaseURL, DEFAULT_FIREBASE_CONFIG.databaseURL, 'VITE_FIREBASE_DATABASE_URL'),
-    projectId: pick(rawProjectId, DEFAULT_FIREBASE_CONFIG.projectId, 'VITE_FIREBASE_PROJECT_ID'),
-    storageBucket: pick(rawStorageBucket, DEFAULT_FIREBASE_CONFIG.storageBucket, 'VITE_FIREBASE_STORAGE_BUCKET'),
-    messagingSenderId: pick(
-      rawMessagingSenderId,
-      DEFAULT_FIREBASE_CONFIG.messagingSenderId,
-      'VITE_FIREBASE_MESSAGING_SENDER_ID'
-    ),
-    appId: pick(rawAppId, DEFAULT_FIREBASE_CONFIG.appId, 'VITE_FIREBASE_APP_ID'),
-    measurementId: rawMeasurementId || DEFAULT_FIREBASE_CONFIG.measurementId,
-  };
-
-  if (fallbackUsed.length > 0 && !warnedConfigFallbacks) {
-    warnedConfigFallbacks = true;
-    console.warn(`[Firebase] Using built-in config fallback for missing env var(s): ${fallbackUsed.join(', ')}.`);
-  }
-
-  return resolved;
-}
-
-/** Returns exact list of missing or malformed required Firebase Vite env vars. */
-export function getMissingFirebaseEnvKeys(): string[] {
-  const raw = getRawFirebaseEnv();
-  const missing: string[] = [];
-  if (!raw.apiKey) missing.push('VITE_FIREBASE_API_KEY');
-  if (!raw.databaseURL) {
-    missing.push('VITE_FIREBASE_DATABASE_URL');
-  } else if (!/^https:\/\/.+/.test(raw.databaseURL)) {
-    missing.push('VITE_FIREBASE_DATABASE_URL (must start with https://)');
-  }
-  if (!raw.projectId) missing.push('VITE_FIREBASE_PROJECT_ID');
-  if (!raw.appId) missing.push('VITE_FIREBASE_APP_ID');
-  return missing;
-}
-
-function readFirebaseConfig() {
-  const missing = getMissingFirebaseEnvKeys();
-  if (missing.length > 0) return null;
-  const raw = getRawFirebaseEnv();
-  return {
-    apiKey: raw.apiKey,
-    authDomain: raw.authDomain || `${raw.projectId}.firebaseapp.com`,
-    databaseURL: raw.databaseURL,
-    projectId: raw.projectId,
-    storageBucket: raw.storageBucket,
-    messagingSenderId: raw.messagingSenderId,
-    appId: raw.appId,
-    measurementId: raw.measurementId,
-  };
-}
-
-function getFirebaseErrorDetails(err: unknown, fallback: string): { code: string; message: string } {
-  const rawCode =
-    typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
-  const message = err instanceof Error ? err.message : fallback;
-  return { code: rawCode || 'unknown', message };
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const err = new Error(
-        `${label} timed out after ${Math.round(timeoutMs / 1000)}s. Check your internet connection, Firebase Realtime Database URL, and that the database is created & rules are published.`
-      ) as Error & { code?: string };
-      err.code = 'timeout';
-      reject(err);
-    }, timeoutMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      }
-    );
-  });
-}
-
-function waitForAuthState(auth: Auth, timeoutMs: number): Promise<User | null> {
-  if (auth.currentUser) return Promise.resolve(auth.currentUser);
-  return new Promise<User | null>((resolve, reject) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      unsub();
-      const err = new Error(
-        `Firebase Auth state check timed out after ${Math.round(timeoutMs / 1000)}s. Check your network and VITE_FIREBASE_AUTH_DOMAIN.`
-      ) as Error & { code?: string };
-      err.code = 'auth/timeout';
-      reject(err);
-    }, timeoutMs);
-
-    const unsub = onAuthStateChanged(
-      auth,
-      (user) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        unsub();
-        resolve(user);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        unsub();
-        reject(err);
-      }
-    );
-  });
-}
-
-function formatAuthError(err: unknown): string {
-  const { code, message } = getFirebaseErrorDetails(err, 'Anonymous sign-in failed');
-  console.error('[Firebase Auth]', { code, message, err });
-  if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation' || /operation-not-allowed|admin-restricted/i.test(message)) {
-    return 'Anonymous Sign-In is disabled (auth/operation-not-allowed). Enable it in Firebase Console → Authentication → Sign-in method.';
-  }
-  if (code === 'auth/invalid-api-key' || /invalid-api-key/i.test(message)) {
-    return 'Invalid Firebase API key (auth/invalid-api-key). Check VITE_FIREBASE_API_KEY in Vercel and redeploy.';
-  }
-  if (code === 'auth/network-request-failed' || code === 'auth/timeout') {
-    return `Could not reach Firebase Auth (${code}). Check your connection and VITE_FIREBASE_AUTH_DOMAIN.`;
-  }
-  return `Sign-in failed (${code}): ${message}`;
-}
-
-function formatRtdbError(err: unknown, fallback: string): string {
-  const { code, message } = getFirebaseErrorDetails(err, fallback);
-  console.error('[Firebase RTDB]', { code, message, err });
-  if (code === 'PERMISSION_DENIED' || /PERMISSION_DENIED/i.test(message)) {
-    return 'Database permission denied (PERMISSION_DENIED). Publish database.rules.json in Firebase Console → Realtime Database → Rules.';
-  }
-  if (code === 'timeout') {
-    return message;
-  }
-  return code !== 'unknown' ? `${fallback} (${code}): ${message}` : message;
 }
 
 /**
@@ -609,32 +411,16 @@ export class NetworkManager {
   }
 
   private async ensureAuth(): Promise<void> {
-    const missing = getMissingFirebaseEnvKeys();
-    const cfg = readFirebaseConfig();
-    if (!cfg || missing.length > 0) {
-      const message = `Firebase config missing or invalid: ${missing.join(', ')}. Add them in .env.local or Vercel Environment Variables (Production & Preview) and redeploy.`;
-      console.error('[Firebase Config]', { missing, hasConfig: Boolean(cfg) });
-      throw new NetworkError('not_configured', message);
-    }
-
     if (!this.app || !this.auth || !this.db) {
       try {
-        const app = initializeApp(cfg);
-        const auth = getAuth(app);
-        const db = getDatabase(app, cfg.databaseURL);
-        this.app = app;
-        this.auth = auth;
-        this.db = db;
+        const services = getFirebaseServices();
+        this.app = services.app;
+        this.auth = services.auth;
+        this.db = services.db;
       } catch (err) {
         const { code, message } = getFirebaseErrorDetails(err, 'Firebase initialization failed');
-        console.error('[Firebase Init]', { code, message, databaseURL: cfg.databaseURL, err });
-        this.app = null;
-        this.auth = null;
-        this.db = null;
-        throw new NetworkError(
-          'not_configured',
-          `Firebase initialization failed (${code}): ${message}. Verify VITE_FIREBASE_DATABASE_URL and Firebase keys.`
-        );
+        console.error('[Firebase Init]', { code, message, err });
+        throw new NetworkError('not_configured', `Firebase initialization failed (${code}): ${message}`);
       }
 
       // Server clock offset & connection state listeners (attached once)
@@ -662,37 +448,23 @@ export class NetworkManager {
       );
     }
 
-    // Wait for Firebase Auth to restore any persisted session before signing in anonymously
-    const existingUser = await waitForAuthState(this.auth, NETWORK_CONFIG.authTimeoutMs).catch((err) => {
+    // Use the signed-in Google user (session restored via waitForAuthState)
+    const user = await waitForAuthState(this.auth, NETWORK_CONFIG.authTimeoutMs).catch((err) => {
       throw new NetworkError('auth_failed', formatAuthError(err));
     });
-    if (existingUser?.uid) {
-      this.uid = existingUser.uid;
-      return;
+    if (!user?.uid) {
+      throw new NetworkError('auth_failed', 'Please sign in with Google before entering multiplayer.');
     }
-
-    if (this.uid && this.auth.currentUser?.uid === this.uid) return;
-
-    try {
-      const cred = await withTimeout(
-        signInAnonymously(this.auth),
-        NETWORK_CONFIG.authTimeoutMs,
-        'Anonymous sign-in'
-      );
-      if (!cred.user?.uid) {
-        throw new Error('Anonymous sign-in returned no user UID.');
-      }
-      this.uid = cred.user.uid;
-    } catch (err) {
-      throw new NetworkError('auth_failed', formatAuthError(err));
-    }
+    this.uid = user.uid;
   }
 
   public async createRoom(
     maxPlayers: 2 | 3 | 4,
     trackId: string,
     playerName: string,
-    carColor: string
+    carColor: string,
+    avatarId: string = SOCIAL_CONFIG.defaultAvatarId,
+    carId: string = SOCIAL_CONFIG.defaultCarId
   ): Promise<RoomSnapshot> {
     await this.ensureAuth();
     await this.leaveRoom();
@@ -732,6 +504,8 @@ export class NetworkManager {
 
     const playerNode = {
       name: cleanName,
+      avatarId,
+      carId,
       color: carColor,
       ready: true,
       joinedAt: now,
@@ -766,6 +540,8 @@ export class NetworkManager {
     this.roomPlayers.set(this.uid, {
       uid: this.uid,
       name: cleanName,
+      avatarId,
+      carId,
       color: carColor,
       colorHex: hexStringToNum(carColor),
       ready: true,
@@ -780,10 +556,17 @@ export class NetworkManager {
     this.lastRematchToken = 0;
     this.attachRoomListeners(code);
     this.setupPresence(code);
+    this.callbacks.onRoomPresence?.(code, meta.status);
     return this.getCurrentSnapshot()!;
   }
 
-  public async joinRoom(rawCode: string, playerName: string, carColor: string): Promise<RoomSnapshot> {
+  public async joinRoom(
+    rawCode: string,
+    playerName: string,
+    carColor: string,
+    avatarId: string = SOCIAL_CONFIG.defaultAvatarId,
+    carId: string = SOCIAL_CONFIG.defaultCarId
+  ): Promise<RoomSnapshot> {
     await this.ensureAuth();
     const code = sanitizeRoomCode(rawCode);
     if (code.length !== NETWORK_CONFIG.roomCodeLength) {
@@ -845,6 +628,8 @@ export class NetworkManager {
       await withTimeout(
         set(ref(db, `rooms/${code}/players/${this.uid}`), {
           name: cleanName,
+          avatarId,
+          carId,
           color: carColor,
           ready: false,
           joinedAt: now,
@@ -864,6 +649,8 @@ export class NetworkManager {
     this.roomPlayers.set(this.uid, {
       uid: this.uid,
       name: cleanName,
+      avatarId,
+      carId,
       color: carColor,
       colorHex: hexStringToNum(carColor),
       ready: false,
@@ -878,7 +665,27 @@ export class NetworkManager {
     this.lastRematchToken = meta.rematchToken ?? 0;
     this.attachRoomListeners(code);
     this.setupPresence(code);
+    this.callbacks.onRoomPresence?.(code, meta.status);
     return this.getCurrentSnapshot()!;
+  }
+
+  public async updateLocalPlayerMeta(patch: {
+    name?: string;
+    avatarId?: string;
+    carId?: string;
+    color?: string;
+  }): Promise<void> {
+    if (!this.db || !this.roomCode || !this.uid) return;
+    const cleanPatch: Record<string, unknown> = { lastSeen: serverTimestamp() };
+    if (patch.name) cleanPatch.name = patch.name;
+    if (patch.avatarId) cleanPatch.avatarId = patch.avatarId;
+    if (patch.carId) cleanPatch.carId = patch.carId;
+    if (patch.color) cleanPatch.color = patch.color;
+    try {
+      await update(ref(this.db, `rooms/${this.roomCode}/players/${this.uid}`), cleanPatch);
+    } catch {
+      // non-fatal
+    }
   }
 
   private setupPresence(code: string): void {
@@ -916,15 +723,20 @@ export class NetworkManager {
             this.remoteBuffers.clear();
             this.cleanupRoomListeners();
             this.stopTimers();
+            this.callbacks.onRoomPresence?.('', '');
             this.callbacks.onRoomClosed();
           }
           return;
         }
         const nextMeta = snap.val() as RoomMeta;
+        const prevStatus = this.roomMeta?.status;
         const nextToken = nextMeta.rematchToken || 0;
         const rematchChanged = nextToken > 0 && nextToken !== this.lastRematchToken;
         this.lastRematchToken = nextToken;
         this.roomMeta = nextMeta;
+        if (this.roomCode && nextMeta.status !== prevStatus) {
+          this.callbacks.onRoomPresence?.(this.roomCode, nextMeta.status);
+        }
 
         if (rematchChanged) {
           // Each client resets its own player node so security rules remain strict
@@ -945,6 +757,8 @@ export class NetworkManager {
           string,
           {
             name?: string;
+            avatarId?: string;
+            carId?: string;
             color?: string;
             ready?: boolean;
             joinedAt?: number;
@@ -1019,6 +833,8 @@ export class NetworkManager {
           this.roomPlayers.set(uid, {
             uid,
             name: raw.name ?? 'Racer',
+            avatarId: raw.avatarId || SOCIAL_CONFIG.defaultAvatarId,
+            carId: raw.carId || SOCIAL_CONFIG.defaultCarId,
             color,
             colorHex: hexStringToNum(color),
             ready: Boolean(raw.ready),
@@ -1221,6 +1037,7 @@ export class NetworkManager {
     this.lastPlayerRecvLocalMs.clear();
     this.cleanupRoomListeners();
     this.stopTimers();
+    if (code) this.callbacks.onRoomPresence?.('', '');
 
     if (!db || !code || !myUid) return;
 

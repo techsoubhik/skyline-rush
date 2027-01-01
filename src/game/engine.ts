@@ -27,6 +27,11 @@ import {
   type RoomSnapshot,
   type SampledRemoteState,
 } from './network';
+import { AuthScreenUI, AuthService } from './auth';
+import { FriendsService, FriendsUI } from './friends';
+import { GarageUI } from './garage';
+import { ProfileService, ProfileUI, type UserProfile } from './profile';
+import { SOCIAL_CONFIG, getCarById, renderAvatarHtml } from './socialConfig';
 import { buildGameTextures, type GameTextures } from './textures';
 import { RAIL_LIMIT, TUNNEL_END_S, TUNNEL_START_S, Track } from './track';
 import { VehicleSim } from './vehicle';
@@ -221,7 +226,16 @@ export class GameEngine {
   private mpCountdownActive = false;
   private mpProgressSendTimer = 0;
   private mpStandingsTimer = 0;
-  private mpRemoteVisuals = new Map<string, { visual: CarVisual; tagEl: HTMLElement; colorHex: number }>();
+  private mpRemoteVisuals = new Map<string, { visual: CarVisual; tagEl: HTMLElement; colorHex: number; carId: string }>();
+  private authService!: AuthService;
+  private authUI!: AuthScreenUI;
+  private profileService = new ProfileService();
+  private profileUI!: ProfileUI;
+  private garageUI!: GarageUI;
+  private friendsService!: FriendsService;
+  private friendsUI!: FriendsUI;
+  private selectedCarId: string = SOCIAL_CONFIG.defaultCarId;
+  private pendingRoomCode: string | null = null;
   private mpRemoteSample: SampledRemoteState = {
     x: 0,
     y: 0,
@@ -466,8 +480,11 @@ export class GameEngine {
       this.controls,
       this.config,
       {
-        onStartRace: () => this.startCountdown(),
+        onStartRace: () => this.openPreRaceGarage(),
         onOpenMultiplayer: () => this.openMultiplayer(),
+        onOpenProfile: () => this.openProfilePage(),
+        onOpenGarage: () => this.openGarage('menu'),
+        onOpenFriends: () => this.openFriendsPage(),
         onRematch: () => void this.network.triggerRematch(),
         onLeaveMultiplayer: () => void this.leaveMultiplayerToMenu(),
         onToggleCamera: () => this.cycleCamera(),
@@ -516,19 +533,33 @@ export class GameEngine {
         this.lobby.showRoomError(msg);
         this.hud.showAlert('NETWORK ERROR', 'orange', 1.8);
       },
+      onRoomPresence: (roomCode, roomStatus) => {
+        this.friendsService?.setActiveRoom(roomCode, roomStatus);
+      },
     });
 
     this.lobby = new LobbyUI(uiRoot, this.network.isConfigured, {
       onBackToMenu: () => this.returnToMenu(),
       onCreateRoom: async (maxPlayers, trackId, name, color) => {
-        const snap = await this.network.createRoom(maxPlayers, trackId, name, color);
+        const avatarId = this.profileService.current?.avatarId ?? SOCIAL_CONFIG.defaultAvatarId;
+        const effectiveName = this.profileService.current?.name || name;
+        const snap = await this.network.createRoom(
+          maxPlayers,
+          trackId,
+          effectiveName,
+          color,
+          avatarId,
+          this.selectedCarId
+        );
         this.isMultiplayer = true;
         this.mpRoomSnap = snap;
         this.lobby.renderRoom(snap);
         this.lobby.showScreen('room');
       },
       onJoinRoom: async (code, name, color) => {
-        const snap = await this.network.joinRoom(code, name, color);
+        const avatarId = this.profileService.current?.avatarId ?? SOCIAL_CONFIG.defaultAvatarId;
+        const effectiveName = this.profileService.current?.name || name;
+        const snap = await this.network.joinRoom(code, effectiveName, color, avatarId, this.selectedCarId);
         this.isMultiplayer = true;
         this.mpRoomSnap = snap;
         this.lobby.renderRoom(snap);
@@ -542,6 +573,122 @@ export class GameEngine {
       },
       onLeaveRoom: async () => {
         await this.leaveMultiplayerToMenu();
+      },
+      onOpenGarage: () => this.openGarage('lobby'),
+      onOpenInviteFriends: () => this.friendsUI.showInviteModal(),
+    });
+
+    // Social UI modules: Profile, Garage, Friends, and Google Auth
+    this.profileUI = new ProfileUI(uiRoot, {
+      onCompleteSetup: async (name, avatarId, bannerId) => {
+        const user = this.authService.currentUser;
+        if (!user) throw new Error('Not signed in.');
+        const profile = await this.profileService.createProfile(user.uid, name, avatarId, bannerId);
+        this.onProfileReady(profile);
+      },
+      onSaveProfile: async (name, avatarId, bannerId) => {
+        const updated = await this.profileService.updateProfile(name, avatarId, bannerId);
+        this.friendsService.updateLocalProfileRef(updated);
+        this.hud.setMenuProfile(updated.name, updated.avatarId);
+        this.lobby.setDefaultPlayerName(updated.name);
+        if (this.mpRoomSnap) {
+          void this.network.updateLocalPlayerMeta({ name: updated.name, avatarId: updated.avatarId });
+        }
+        this.profileUI.showProfile(updated);
+      },
+      onSignOut: async () => {
+        await this.handleSignOut();
+      },
+      onClose: () => this.returnToMenu(),
+    });
+
+    this.garageUI = new GarageUI(uiRoot, {
+      onSelectCar: (carId) => {
+        this.selectedCarId = getCarById(carId).id;
+        void this.profileService.setSelectedCar(this.selectedCarId);
+        if (this.mpRoomSnap) {
+          void this.network.updateLocalPlayerMeta({ carId: this.selectedCarId });
+        }
+      },
+      onConfirmRace: (carId) => {
+        this.selectedCarId = getCarById(carId).id;
+        void this.profileService.setSelectedCar(this.selectedCarId);
+        this.startCountdown();
+      },
+      onClose: (context) => {
+        if (context === 'lobby') {
+          this.mode = 'lobby';
+          this.hud.setMode('lobby');
+          this.lobby.showScreen('room');
+        } else {
+          this.returnToMenu();
+        }
+      },
+    });
+
+    this.friendsService = new FriendsService({
+      onStateChange: (state) => {
+        this.hud.setFriendsBadge(state.pendingRequests.length);
+        this.friendsUI.render(state);
+      },
+      onJoinInvite: async (code) => {
+        await this.joinRoomByCodeFromSocial(code);
+      },
+      onJoinFriendRoom: async (code) => {
+        await this.joinRoomByCodeFromSocial(code);
+      },
+      onError: (msg) => {
+        console.warn('[Friends]', msg);
+      },
+    });
+
+    this.friendsUI = new FriendsUI(uiRoot, {
+      onSendRequest: (q) => this.friendsService.sendFriendRequest(q),
+      onAcceptRequest: (uid) => this.friendsService.acceptRequest(uid),
+      onDeclineRequest: (uid) => this.friendsService.declineRequest(uid),
+      onRemoveFriend: (uid) => this.friendsService.removeFriend(uid),
+      onJoinFriendRoom: async (code) => {
+        this.friendsUI.hide();
+        await this.joinRoomByCodeFromSocial(code);
+      },
+      onInviteFriend: async (friendUid) => {
+        if (!this.mpRoomSnap) throw new Error('Create or join a room first.');
+        await this.friendsService.sendRaceInvite(friendUid, this.mpRoomSnap.code, this.mpRoomSnap.meta.trackId);
+      },
+      onAcceptInvite: async (invite) => {
+        await this.friendsService.respondInvite(invite.id, 'joined');
+        this.friendsUI.hide();
+        await this.joinRoomByCodeFromSocial(invite.roomCode);
+      },
+      onDeclineInvite: async (invite) => {
+        await this.friendsService.respondInvite(invite.id, 'declined');
+      },
+      onClose: () => this.returnToMenu(),
+    });
+
+    this.authUI = new AuthScreenUI(uiRoot, async (preferRedirect) => {
+      await this.authService.signInWithGoogle(preferRedirect);
+    });
+    this.authUI.setChecking(true);
+
+    this.authService = new AuthService({
+      onSignedIn: (user) => {
+        void this.handleUserSignedIn(user.uid, user.displayName ?? '');
+      },
+      onSignedOut: () => {
+        this.friendsService.stop();
+        this.profileUI.hideAll();
+        this.garageUI.hide();
+        this.friendsUI.hide();
+        this.lobby.showScreen('hidden');
+        this.mode = 'lobby';
+        this.hud.setMode('lobby');
+        this.authUI.setChecking(false);
+        this.authUI.show();
+      },
+      onError: (msg) => {
+        this.authUI.setChecking(false);
+        this.authUI.setError(msg);
       },
     });
 
@@ -594,15 +741,19 @@ export class GameEngine {
       }
     });
 
-    // Support direct room invite links (?room=ABCDE)
+    // Save any ?room=ABCDE deep-link until after sign-in and profile setup complete
     const roomParam = new URLSearchParams(window.location.search).get('room');
     if (roomParam) {
       const clean = sanitizeRoomCode(roomParam);
       if (clean.length === NETWORK_CONFIG.roomCodeLength) {
-        this.openMultiplayer();
-        this.lobby.prefillRoomCodeAndOpen(clean);
+        this.pendingRoomCode = clean;
       }
     }
+
+    // Hide main menu under the Google Sign-In screen until auth resolves
+    this.mode = 'lobby';
+    this.hud.setMode('lobby');
+    void this.authService.init();
 
     this.resize();
     this.lastFrameMs = performance.now();
@@ -1145,6 +1296,130 @@ export class GameEngine {
     this.fxCanvas.height = Math.floor(h * fxRatio);
   }
 
+  private async handleUserSignedIn(uid: string, displayName: string): Promise<void> {
+    this.authUI.setChecking(true);
+    this.authUI.setStatus('Loading your profile…');
+    try {
+      const profile = await this.profileService.loadProfile(uid);
+      if (!profile) {
+        this.authUI.hide();
+        this.profileUI.showSetup(displayName);
+        return;
+      }
+      this.onProfileReady(profile);
+    } catch (err) {
+      this.authUI.setChecking(false);
+      this.authUI.setError(err instanceof Error ? err.message : 'Could not load profile.');
+      this.authUI.show();
+    }
+  }
+
+  private onProfileReady(profile: UserProfile): void {
+    this.authUI.hide();
+    this.profileUI.hideAll();
+    this.selectedCarId = getCarById(profile.selectedCarId).id;
+    this.hud.setMenuProfile(profile.name, profile.avatarId);
+    this.lobby.setDefaultPlayerName(profile.name);
+    this.friendsUI.setMyFriendCode(profile.friendCode);
+    this.friendsService.start(profile);
+
+    if (profile.stats.bestLapSec > 10 && (this.bestTime === null || profile.stats.bestLapSec < this.bestTime)) {
+      this.bestTime = profile.stats.bestLapSec;
+      this.hud.setBestTime(this.bestTime);
+    }
+
+    if (this.pendingRoomCode) {
+      const code = this.pendingRoomCode;
+      this.pendingRoomCode = null;
+      this.openMultiplayer();
+      this.lobby.prefillRoomCodeAndOpen(code);
+      return;
+    }
+
+    this.returnToMenu();
+  }
+
+  private openProfilePage(): void {
+    if (!this.profileService.current) return;
+    this.audio.unlock();
+    this.silenceAudio();
+    this.mode = 'lobby';
+    this.hud.setMode('lobby');
+    this.lobby.showScreen('hidden');
+    this.garageUI.hide();
+    this.friendsUI.hide();
+    this.profileUI.showProfile(this.profileService.current);
+  }
+
+  private openPreRaceGarage(): void {
+    this.audio.unlock();
+    this.openGarage('pre_single');
+  }
+
+  private openGarage(context: 'menu' | 'pre_single' | 'lobby'): void {
+    this.audio.unlock();
+    this.silenceAudio();
+    this.mode = 'lobby';
+    this.hud.setMode('lobby');
+    if (context !== 'lobby') {
+      this.lobby.showScreen('hidden');
+    } else {
+      this.lobby.showScreen('hidden');
+    }
+    this.profileUI.hideAll();
+    this.friendsUI.hide();
+    this.garageUI.show(context, this.selectedCarId);
+  }
+
+  private openFriendsPage(): void {
+    this.audio.unlock();
+    this.silenceAudio();
+    this.mode = 'lobby';
+    this.hud.setMode('lobby');
+    this.lobby.showScreen('hidden');
+    this.profileUI.hideAll();
+    this.garageUI.hide();
+    this.friendsUI.show();
+  }
+
+  private async joinRoomByCodeFromSocial(code: string): Promise<void> {
+    this.audio.unlock();
+    this.silenceAudio();
+    this.profileUI.hideAll();
+    this.garageUI.hide();
+    this.friendsUI.hide();
+    const profile = this.profileService.current;
+    const playerName = profile?.name || 'Racer';
+    const avatarId = profile?.avatarId ?? SOCIAL_CONFIG.defaultAvatarId;
+    const carColor = getCarById(this.selectedCarId).defaultBodyCss;
+    this.mode = 'lobby';
+    this.hud.setMode('lobby');
+    try {
+      const snap = await this.network.joinRoom(code, playerName, carColor, avatarId, this.selectedCarId);
+      this.isMultiplayer = true;
+      this.mpRoomSnap = snap;
+      this.lobby.renderRoom(snap);
+      this.lobby.showScreen('room');
+    } catch (err) {
+      this.openMultiplayer();
+      this.lobby.prefillRoomCodeAndOpen(code);
+      throw err;
+    }
+  }
+
+  private async handleSignOut(): Promise<void> {
+    await this.friendsService.goOffline();
+    this.friendsService.stop();
+    if (this.mpRoomSnap) {
+      await this.network.leaveRoom();
+      this.clearRemoteVisuals();
+      this.isMultiplayer = false;
+      this.mpRoomSnap = null;
+    }
+    this.profileService.current = null;
+    await this.authService.signOut();
+  }
+
   private openMultiplayer(): void {
     this.audio.unlock();
     this.isMultiplayer = false;
@@ -1246,21 +1521,29 @@ export class GameEngine {
     for (const p of snap.players) {
       if (p.uid === snap.localUid) continue;
       alive.add(p.uid);
+      const carDef = getCarById(p.carId);
+      const existing = this.mpRemoteVisuals.get(p.uid);
+      if (existing && existing.carId !== carDef.id) {
+        this.scene.remove(existing.visual.root);
+        existing.tagEl.remove();
+        this.mpRemoteVisuals.delete(p.uid);
+      }
       if (!this.mpRemoteVisuals.has(p.uid)) {
-        const livery: CarLivery = { bodyHex: p.colorHex, accentHex: p.colorHex, lod: 'lod1' };
+        const livery: CarLivery = { bodyHex: p.colorHex || carDef.defaultBodyHex, accentHex: p.colorHex || carDef.accentHex, lod: 'lod1' };
         const visual = this.carGltf
           ? buildCarFromGltf(this.carGltf, livery, this.textures, this.maxAniso)
           : buildPlaceholderCar(livery, this.textures);
         this.scene.add(visual.root);
 
         const tagEl = document.createElement('div');
-        tagEl.className = 'mp-car-tag';
-        tagEl.textContent = p.name;
+        tagEl.className = 'mp-car-tag sr-car-tag';
+        tagEl.innerHTML = `${renderAvatarHtml(p.avatarId, 18)}<span></span>`;
+        tagEl.querySelector('span')!.textContent = p.name;
         tagEl.style.borderBottomColor = p.color;
         tagEl.style.borderBottomWidth = '2px';
         this.hud.mpNameTagsLayer.appendChild(tagEl);
 
-        this.mpRemoteVisuals.set(p.uid, { visual, tagEl, colorHex: p.colorHex });
+        this.mpRemoteVisuals.set(p.uid, { visual, tagEl, colorHex: p.colorHex, carId: carDef.id });
       }
     }
 
@@ -2117,6 +2400,11 @@ export class GameEngine {
           this.network.sendProgress(this.mpCurrentLap, this.track.checkpoints.length, this.track.finishS, true, this.raceTime * 1000);
           const finalStandings = this.computeMultiplayerStandings();
           this.hud.showMultiplayerFinish(finalStandings, Boolean(this.mpRoomSnap?.isHost));
+          const localStanding = finalStandings.find((s) => s.isLocal);
+          void this.profileService.recordRaceResult({
+            won: (localStanding?.rank ?? rank) === 1,
+            lapSec: this.raceTime / Math.max(1, this.mpTotalLaps),
+          });
         } else {
           const isNewBest = this.savedBestTimeBeforeFinish === null || this.raceTime < this.savedBestTimeBeforeFinish;
           if (isNewBest) {
@@ -2129,6 +2417,10 @@ export class GameEngine {
               // ignore
             }
           }
+          void this.profileService.recordRaceResult({
+            won: rank === 1,
+            lapSec: this.raceTime,
+          });
           this.hud.setBestTime(this.bestTime);
           this.hud.showFinish(rank, this.raceTime, this.bestTime ?? this.raceTime, isNewBest);
         }

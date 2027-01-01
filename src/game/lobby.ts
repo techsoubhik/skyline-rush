@@ -17,6 +17,7 @@ import {
   savePlayerName,
   type RoomSnapshot,
 } from './network';
+import { getCarById, renderAvatarHtml } from './socialConfig';
 
 export type LobbyScreen = 'hidden' | 'home' | 'create' | 'join' | 'room';
 
@@ -27,6 +28,8 @@ export interface LobbyCallbacks {
   onToggleReady: (ready: boolean) => Promise<void>;
   onStartRace: () => Promise<void>;
   onLeaveRoom: () => Promise<void>;
+  onOpenGarage?: () => void;
+  onOpenInviteFriends?: () => void;
 }
 
 export class LobbyUI {
@@ -190,6 +193,8 @@ export class LobbyUI {
           <div class="mp-share-row">
             <button type="button" class="secondary-btn small-btn" id="mp-btn-copy"><span>COPY CODE</span></button>
             <button type="button" class="secondary-btn small-btn" id="mp-btn-share"><span>SHARE</span></button>
+            <button type="button" class="secondary-btn small-btn" id="mp-btn-invite"><span>INVITE</span></button>
+            <button type="button" class="secondary-btn small-btn" id="mp-btn-garage"><span>GARAGE</span></button>
           </div>
 
           <div class="mp-conn-banner" id="mp-conn-banner" hidden>Reconnecting to server…</div>
@@ -340,6 +345,13 @@ export class LobbyUI {
       }
     });
 
+    this.container.querySelector('#mp-btn-invite')!.addEventListener('click', () => {
+      this.cb.onOpenInviteFriends?.();
+    });
+    this.container.querySelector('#mp-btn-garage')!.addEventListener('click', () => {
+      this.cb.onOpenGarage?.();
+    });
+
     this.readyBtn.addEventListener('click', () => {
       if (!this.currentSnap || this.busy) return;
       const me = this.currentSnap.players.find((p) => p.uid === this.currentSnap!.localUid);
@@ -473,6 +485,11 @@ export class LobbyUI {
     this.connBannerEl.hidden = connected;
   }
 
+  public setDefaultPlayerName(name: string): void {
+    this.selectedName = name;
+    this.nameInput.value = name;
+  }
+
   public renderRoom(snap: RoomSnapshot): void {
     this.currentSnap = snap;
     this.roomCodeEl.textContent = snap.code;
@@ -488,10 +505,14 @@ export class LobbyUI {
         const statusLabel = p.disconnected ? 'OFFLINE' : p.ready ? 'READY' : 'WAIT';
         const hostTag = p.isHost ? `<span class="mp-tag is-host">HOST</span>` : '';
         const meTag = isMe ? `<span class="mp-tag">YOU</span>` : '';
+        const carName = getCarById(p.carId).name;
         return `
-          <div class="mp-player-row">
-            <span class="mp-color-dot" style="background:${p.color}"></span>
-            <span class="mp-player-name">${this.escapeHtml(p.name)}</span>
+          <div class="mp-player-row sr-friend-row">
+            ${renderAvatarHtml(p.avatarId, 32)}
+            <span class="sr-friend-meta">
+              <span class="mp-player-name"><span class="mp-color-dot" style="background:${p.color};display:inline-block;margin-right:6px;vertical-align:middle"></span>${this.escapeHtml(p.name)}</span>
+              <small class="sr-friend-status">${this.escapeHtml(carName)}</small>
+            </span>
             <span class="mp-tags">${hostTag}${meTag}<span class="mp-tag ${statusCls}">${statusLabel}</span></span>
           </div>
         `;

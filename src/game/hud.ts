@@ -8,6 +8,7 @@ import type {
 import type { ControlsManager, RawControlButtons } from './controls';
 import type { CheckpointDef } from './track';
 import type { VehicleSnapshot, WheelTelemetry } from './vehicle';
+import { renderAvatarHtml } from './socialConfig';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 export type Difficulty = 'easy' | 'medium' | 'hard';
@@ -27,6 +28,9 @@ export interface StandingEntry {
 export interface HudCallbacks {
   onStartRace: () => void;
   onOpenMultiplayer: () => void;
+  onOpenProfile?: () => void;
+  onOpenGarage?: () => void;
+  onOpenFriends?: () => void;
   onRematch: () => void;
   onLeaveMultiplayer: () => void;
   onToggleCamera: () => void;
@@ -314,7 +318,19 @@ export class GameHud {
             <span class="brand-kicker">Horizon Physics Edition</span>
             <h1 class="brand-title">SKYLINE <span class="accent">RUSH</span></h1>
           </div>
-          <div class="menu-top-actions">
+          <div class="menu-top-actions sr-menu-actions">
+            <button type="button" class="slant-btn sr-profile-chip" id="menu-profile-btn" aria-label="Open profile">
+              <span class="sr-profile-chip-inner">
+                <span id="menu-profile-avatar"></span>
+                <span id="menu-profile-name">PROFILE</span>
+              </span>
+            </button>
+            <button type="button" class="slant-btn" id="menu-garage-btn" aria-label="Open garage">
+              <span>GARAGE</span>
+            </button>
+            <button type="button" class="slant-btn sr-badge-btn" id="menu-friends-btn" aria-label="Open friends">
+              <span>FRIENDS <b class="sr-badge sr-badge-inline" id="menu-friends-badge" hidden>0</b></span>
+            </button>
             <button type="button" class="slant-btn" id="menu-settings-btn" aria-label="Open tuning settings">
               <span>TUNE</span>
             </button>
@@ -625,6 +641,18 @@ export class GameHud {
     this.root.querySelector('#btn-multiplayer')!.addEventListener('click', () => {
       unlock();
       cb.onOpenMultiplayer();
+    });
+    this.root.querySelector('#menu-profile-btn')!.addEventListener('click', () => {
+      unlock();
+      cb.onOpenProfile?.();
+    });
+    this.root.querySelector('#menu-garage-btn')!.addEventListener('click', () => {
+      unlock();
+      cb.onOpenGarage?.();
+    });
+    this.root.querySelector('#menu-friends-btn')!.addEventListener('click', () => {
+      unlock();
+      cb.onOpenFriends?.();
     });
     this.mpRematchBtn.addEventListener('click', () => cb.onRematch());
     this.root.querySelector('#mp-btn-finish-leave')!.addEventListener('click', () => cb.onLeaveMultiplayer());
@@ -1084,5 +1112,19 @@ export class GameHud {
           wLines;
       }
     }
+  }
+
+  public setMenuProfile(name: string, avatarId: string): void {
+    const nameEl = this.root.querySelector('#menu-profile-name');
+    const avatarEl = this.root.querySelector('#menu-profile-avatar');
+    if (nameEl) nameEl.textContent = name || 'PROFILE';
+    if (avatarEl) avatarEl.innerHTML = renderAvatarHtml(avatarId, 20);
+  }
+
+  public setFriendsBadge(count: number): void {
+    const badge = this.root.querySelector('#menu-friends-badge') as HTMLElement | null;
+    if (!badge) return;
+    badge.textContent = String(count);
+    badge.hidden = count <= 0;
   }
 }
