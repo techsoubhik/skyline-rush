@@ -281,26 +281,95 @@ export function savePlayerColor(hex: string): void {
   }
 }
 
+/**
+ * Public Firebase web client config fallback for `skyline-rush-game`.
+ * Environment variables (`VITE_FIREBASE_*`) always override these values when set.
+ */
+const DEFAULT_FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyCmfIfEv4TOy2NV72bGVF-BWc55htun-0o',
+  authDomain: 'skyline-rush-game.firebaseapp.com',
+  databaseURL: 'https://skyline-rush-game-default-rtdb.asia-southeast1.firebasedatabase.app',
+  projectId: 'skyline-rush-game',
+  storageBucket: 'skyline-rush-game.firebasestorage.app',
+  messagingSenderId: '338310301956',
+  appId: '1:338310301956:web:f9b5b1d2d532c524526851',
+  measurementId: 'G-8MZ9SL8D3V',
+} as const;
+
 let warnedDatabaseUrlAlias = false;
+let warnedConfigFallbacks = false;
+let warnedHostTypos = false;
 
 function getRawFirebaseEnv() {
+  const rawApiKey = (import.meta.env.VITE_FIREBASE_API_KEY ?? '').trim();
+  const rawAuthDomain = (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN ?? '').trim();
   const primaryDbUrl = (import.meta.env.VITE_FIREBASE_DATABASE_URL ?? '').trim();
   const aliasDbUrl = (import.meta.env.VITE_DATABASE_URL ?? '').trim();
+  const rawProjectId = (import.meta.env.VITE_FIREBASE_PROJECT_ID ?? '').trim();
+  const rawStorageBucket = (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ?? '').trim();
+  const rawMessagingSenderId = (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ?? '').trim();
+  const rawAppId = (import.meta.env.VITE_FIREBASE_APP_ID ?? '').trim();
+  const rawMeasurementId = (import.meta.env.VITE_FIREBASE_MEASUREMENT_ID ?? '').trim();
+
   if (!primaryDbUrl && aliasDbUrl && !warnedDatabaseUrlAlias) {
     warnedDatabaseUrlAlias = true;
     console.warn(
       '[Firebase] Using VITE_DATABASE_URL fallback. Rename it to VITE_FIREBASE_DATABASE_URL in .env.local / Vercel for consistency.'
     );
   }
-  return {
-    apiKey: (import.meta.env.VITE_FIREBASE_API_KEY ?? '').trim(),
-    authDomain: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN ?? '').trim(),
-    databaseURL: (primaryDbUrl || aliasDbUrl).replace(/\/+$/, ''),
-    projectId: (import.meta.env.VITE_FIREBASE_PROJECT_ID ?? '').trim(),
-    storageBucket: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ?? '').trim(),
-    messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ?? '').trim(),
-    appId: (import.meta.env.VITE_FIREBASE_APP_ID ?? '').trim(),
+
+  let authDomain = rawAuthDomain;
+  let databaseURL = (primaryDbUrl || aliasDbUrl).replace(/\/+$/, '');
+
+  // Catch and repair exact host typos observed in Vercel env vars so clients do not hang on DNS lookup
+  const typoNotes: string[] = [];
+  if (authDomain.includes('skyine-rush-game.')) {
+    authDomain = authDomain.replace('skyine-rush-game.', 'skyline-rush-game.');
+    typoNotes.push('VITE_FIREBASE_AUTH_DOMAIN ("skyine" → "skyline")');
+  }
+  if (databaseURL.includes('.asiasoutheast1.')) {
+    databaseURL = databaseURL.replace('.asiasoutheast1.', '.asia-southeast1.');
+    typoNotes.push('VITE_FIREBASE_DATABASE_URL ("asiasoutheast1" → "asia-southeast1")');
+  }
+  if (typoNotes.length > 0 && !warnedHostTypos) {
+    warnedHostTypos = true;
+    console.warn(
+      `[Firebase] Auto-corrected typo(s) in env vars: ${typoNotes.join(', ')}. Please update them in Vercel → Settings → Environment Variables.`
+    );
+  }
+
+  const fallbackUsed: string[] = [];
+  const pick = (val: string, fallback: string, key: string): string => {
+    if (val) return val;
+    fallbackUsed.push(key);
+    return fallback;
   };
+
+  const resolved = {
+    apiKey: pick(rawApiKey, DEFAULT_FIREBASE_CONFIG.apiKey, 'VITE_FIREBASE_API_KEY'),
+    authDomain: pick(
+      authDomain || (rawProjectId ? `${rawProjectId}.firebaseapp.com` : ''),
+      DEFAULT_FIREBASE_CONFIG.authDomain,
+      'VITE_FIREBASE_AUTH_DOMAIN'
+    ),
+    databaseURL: pick(databaseURL, DEFAULT_FIREBASE_CONFIG.databaseURL, 'VITE_FIREBASE_DATABASE_URL'),
+    projectId: pick(rawProjectId, DEFAULT_FIREBASE_CONFIG.projectId, 'VITE_FIREBASE_PROJECT_ID'),
+    storageBucket: pick(rawStorageBucket, DEFAULT_FIREBASE_CONFIG.storageBucket, 'VITE_FIREBASE_STORAGE_BUCKET'),
+    messagingSenderId: pick(
+      rawMessagingSenderId,
+      DEFAULT_FIREBASE_CONFIG.messagingSenderId,
+      'VITE_FIREBASE_MESSAGING_SENDER_ID'
+    ),
+    appId: pick(rawAppId, DEFAULT_FIREBASE_CONFIG.appId, 'VITE_FIREBASE_APP_ID'),
+    measurementId: rawMeasurementId || DEFAULT_FIREBASE_CONFIG.measurementId,
+  };
+
+  if (fallbackUsed.length > 0 && !warnedConfigFallbacks) {
+    warnedConfigFallbacks = true;
+    console.warn(`[Firebase] Using built-in config fallback for missing env var(s): ${fallbackUsed.join(', ')}.`);
+  }
+
+  return resolved;
 }
 
 /** Returns exact list of missing or malformed required Firebase Vite env vars. */
@@ -330,6 +399,7 @@ function readFirebaseConfig() {
     storageBucket: raw.storageBucket,
     messagingSenderId: raw.messagingSenderId,
     appId: raw.appId,
+    measurementId: raw.measurementId,
   };
 }
 
