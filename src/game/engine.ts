@@ -5,15 +5,25 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { SoundEngine } from './audio';
+import { SoundEngine, type EngineAudioFrame } from './audio';
+import { CameraController } from './camera';
 import { buildCarFromGltf, buildPlaceholderCar, loadCarAsset, type CarLivery, type CarVisual } from './car';
+import {
+  createPresetConfig,
+  SURFACES,
+  type DriveType,
+  type HandlingPresetId,
+  type SteeringMode,
+  type VehicleTuningConfig,
+} from './config';
+import { ControlsManager } from './controls';
 import { GameHud, type Difficulty, type GraphicsQuality } from './hud';
 import { buildGameTextures, type GameTextures } from './textures';
 import { RAIL_LIMIT, TUNNEL_END_S, TUNNEL_START_S, Track } from './track';
+import { VehicleSim } from './vehicle';
 import { buildWorld, type WorldHandles } from './world';
 
 type GameMode = 'menu' | 'countdown' | 'racing' | 'paused' | 'finished';
-type CameraMode = 'chase' | 'hood' | 'far';
 
 interface GhostSample {
   t: number;
@@ -167,7 +177,7 @@ const BEST_GHOST_KEY = 'skyline_rush_best_ghost_v1';
 const QUALITY_KEY = 'skyline_rush_quality_v1';
 const DIFFICULTY_KEY = 'skyline_rush_difficulty_v1';
 const VIBRATION_KEY = 'skyline_rush_vibration_v1';
-const GEAR_MAX_KMH = [0, 56, 102, 148, 194, 240, 282, 345];
+const TUNING_KEY = 'skyline_rush_tuning_v1';
 
 export class GameEngine {
   private fxCanvas: HTMLCanvasElement;
@@ -182,6 +192,10 @@ export class GameEngine {
   private track: Track;
   private textures: GameTextures;
   private world: WorldHandles;
+  private config: VehicleTuningConfig;
+  private vehicle: VehicleSim;
+  private controls: ControlsManager;
+  private camCtrl: CameraController;
   private audio: SoundEngine;
   private hud: GameHud;
 
@@ -218,10 +232,6 @@ export class GameEngine {
   private pZeroScale = new THREE.Matrix4().makeScale(0, 0, 0);
 
   private mode: GameMode = 'menu';
-  private camMode: CameraMode = 'chase';
-  private camPos = new THREE.Vector3();
-  private camLook = new THREE.Vector3();
-  private camShake = 0;
   private menuTime = 0;
   private globalTime = 0;
   private raceTime = 0;
@@ -237,7 +247,7 @@ export class GameEngine {
   private lastFrameMs = 0;
   private pausedFromMode: GameMode = 'racing';
 
-  // Graphics Quality, Difficulty, Vibration, Ghost Car & Drift Combo
+  // Graphics Quality, Difficulty, Vibration, Ghost Car
   private quality: GraphicsQuality = 'medium';
   private difficulty: Difficulty = 'medium';
   private vibrationEnabled = true;
@@ -245,11 +255,6 @@ export class GameEngine {
   private bestGhost: GhostSample[] = [];
   private currentGhost: GhostSample[] = [];
   private ghostRecordTimer = 0;
-  private driftSlip = 0; // signed progressive rear-step-out slip [-1..1]
-  private driftDuration = 0;
-  private driftCombo = 0;
-  private driftComboGrace = 0;
-  private driftIntensity = 0;
 
   // Adaptive resolution state (DPR capped at 2; drops only below 40 FPS)
   private currentPixelRatio = 1.5;
@@ -257,15 +262,34 @@ export class GameEngine {
   private adaptTimer = 0;
   private reducedMotion = false;
 
-  // Scratch vectors to avoid GC churn
+  // Reusable scratch vectors & audio frame (zero per-frame heap allocations!)
   private tmpPos = new THREE.Vector3();
   private tmpTan = new THREE.Vector3();
   private tmpRight = new THREE.Vector3();
   private tmpUp = new THREE.Vector3();
+  private tmpNegTan = new THREE.Vector3();
   private tmpBasis = new THREE.Matrix4();
-  private tmpTargetPos = new THREE.Vector3();
-  private tmpTargetLook = new THREE.Vector3();
-  private tmpCarPos = new THREE.Vector3();
+  private tmpSpawnPos = new THREE.Vector3();
+  private tmpSpawnVel = new THREE.Vector3();
+  private tmpFogColor = new THREE.Color();
+  private tmpRainQuat = new THREE.Quaternion();
+  private tmpCarFwd = new THREE.Vector3();
+  private tmpCarRight = new THREE.Vector3();
+  private audioFrame: EngineAudioFrame = {
+    active: false,
+    rpm: 1050,
+    rpmNorm: 0,
+    speedMs: 0,
+    throttle: 0,
+    boostBar: 0,
+    nitroActive: false,
+    frontSlipNorm: 0,
+    rearSlipNorm: 0,
+    frontSurface: 'tarmac',
+    rearSurface: 'tarmac',
+    scraping: false,
+    airborne: false,
+  };
   private speedLines: { angle: number; radius: number; len: number; speed: number }[] = [];
 
   constructor(canvas: HTMLCanvasElement, fxCanvas: HTMLCanvasElement, uiRoot: HTMLElement) {
@@ -363,7 +387,24 @@ export class GameEngine {
     this.composer.addPass(this.fxaaPass);
 
     this.world = buildWorld(this.scene, this.track, this.textures);
+    this.config = this.loadTuningConfig();
+    this.vibrationEnabled = this.config.controls.vibrationEnabled;
+
+    this.vehicle = new VehicleSim(this.track, this.config);
     this.audio = new SoundEngine();
+    this.audio.setProfile(this.config.audio.carProfile);
+    this.audio.setMasterVolume(this.config.audio.masterVolume);
+
+    this.camCtrl = new CameraController(this.camera, this.config);
+    this.controls = new ControlsManager(this.config, {
+      onShiftUp: () => this.vehicle.shiftUp(),
+      onShiftDown: () => this.vehicle.shiftDown(),
+      onToggleCamera: () => this.cycleCamera(),
+      onToggleSound: () => this.toggleSound(),
+      onToggleDebug: () => this.toggleDebug(),
+      onPause: () => this.togglePause(),
+      onFirstGesture: () => this.audio.unlock(),
+    });
 
     // Load best time from localStorage
     try {
@@ -376,24 +417,40 @@ export class GameEngine {
       // ignore storage errors
     }
 
-    this.hud = new GameHud(uiRoot, this.track.checkpoints, this.track.finishS, {
-      onStartRace: () => this.startCountdown(),
-      onToggleCamera: () => this.cycleCamera(),
-      onToggleSound: () => this.toggleSound(),
-      onToggleVibration: () => this.toggleVibration(),
-      onSetQuality: (q) => this.applyQuality(q),
-      onSetDifficulty: (d) => this.setDifficulty(d),
-      onPause: () => this.togglePause(),
-      onResume: () => this.resumeRace(),
-      onRestart: () => this.startCountdown(),
-      onQuitToMenu: () => this.returnToMenu(),
-    });
+    this.hud = new GameHud(
+      uiRoot,
+      this.track.checkpoints,
+      this.track.finishS,
+      this.controls,
+      this.config,
+      {
+        onStartRace: () => this.startCountdown(),
+        onToggleCamera: () => this.cycleCamera(),
+        onToggleSound: () => this.toggleSound(),
+        onToggleVibration: () => this.toggleVibration(),
+        onToggleDebug: () => this.toggleDebug(),
+        onSetQuality: (q) => this.applyQuality(q),
+        onSetDifficulty: (d) => this.setDifficulty(d),
+        onSetPreset: (p) => this.applyPreset(p),
+        onSetDriveType: (dt) => this.setDriveType(dt),
+        onSetSteeringMode: (m) => this.setSteeringMode(m),
+        onCalibrateTilt: () => this.controls.calibrateTilt(),
+        onConfigChange: () => this.applyConfigChanges(),
+        onShiftUp: () => this.vehicle.shiftUp(),
+        onShiftDown: () => this.vehicle.shiftDown(),
+        onPause: () => this.togglePause(),
+        onResume: () => this.resumeRace(),
+        onRestart: () => this.startCountdown(),
+        onQuitToMenu: () => this.returnToMenu(),
+        onFirstGesture: () => this.audio.unlock(),
+      }
+    );
     this.hud.setBestTime(this.bestTime);
     this.hud.setSoundMuted(this.audio.muted);
     this.hud.setVibrationEnabled(this.vibrationEnabled);
     this.hud.setQuality(this.quality);
     this.hud.setDifficulty(this.difficulty);
-    this.hud.setCameraLabel('CAM');
+    this.hud.setCameraLabel(this.camCtrl.getLabel());
 
     // Pre-allocate radial speed lines (subtle edge streaks)
     for (let i = 0; i < 42; i++) {
@@ -494,13 +551,158 @@ export class GameEngine {
     }
   }
 
+  private loadTuningConfig(): VehicleTuningConfig {
+    const base = createPresetConfig('forza');
+    try {
+      const raw = localStorage.getItem(TUNING_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw) as Partial<{
+          preset: HandlingPresetId;
+          driveType: DriveType;
+          steeringMode: SteeringMode;
+          sensitivity: number;
+          deadZone: number;
+          frontGripScale: number;
+          rearGripScale: number;
+          peakSlipDeg: number;
+          steeringAssist: boolean;
+          stabilityAssist: boolean;
+          tractionControl: boolean;
+          autoGearbox: boolean;
+          autoAccel: boolean;
+          motionBlur: boolean;
+          vibrationEnabled: boolean;
+          masterVolume: number;
+          fovChaseRest: number;
+          fovFarRest: number;
+          fovHood: number;
+          fovBumper: number;
+        }>;
+        if (saved.preset === 'arcade' || saved.preset === 'forza' || saved.preset === 'simulation') {
+          Object.assign(base, createPresetConfig(saved.preset));
+        }
+        if (saved.driveType === 'RWD' || saved.driveType === 'FWD' || saved.driveType === 'AWD') {
+          base.drivetrain.driveType = saved.driveType;
+          base.drivetrain.awdFrontSplit = saved.driveType === 'AWD' ? 0.26 : saved.driveType === 'FWD' ? 1.0 : 0.0;
+        }
+        if (saved.steeringMode === 'buttons' || saved.steeringMode === 'slider' || saved.steeringMode === 'tilt') {
+          base.controls.steeringMode = saved.steeringMode;
+        }
+        if (typeof saved.sensitivity === 'number') base.controls.sensitivity = saved.sensitivity;
+        if (typeof saved.deadZone === 'number') base.controls.deadZone = saved.deadZone;
+        if (typeof saved.frontGripScale === 'number') base.tyre.frontGripScale = saved.frontGripScale;
+        if (typeof saved.rearGripScale === 'number') base.tyre.rearGripScale = saved.rearGripScale;
+        if (typeof saved.peakSlipDeg === 'number') base.tyre.peakSlipDeg = saved.peakSlipDeg;
+        if (typeof saved.steeringAssist === 'boolean') base.assists.steeringAssist = saved.steeringAssist;
+        if (typeof saved.stabilityAssist === 'boolean') base.assists.stabilityAssist = saved.stabilityAssist;
+        if (typeof saved.tractionControl === 'boolean') base.assists.tractionControl = saved.tractionControl;
+        if (typeof saved.autoGearbox === 'boolean') base.assists.autoGearbox = saved.autoGearbox;
+        if (typeof saved.autoAccel === 'boolean') base.assists.autoAccel = saved.autoAccel;
+        if (typeof saved.motionBlur === 'boolean') base.camera.motionBlur = saved.motionBlur;
+        if (typeof saved.vibrationEnabled === 'boolean') base.controls.vibrationEnabled = saved.vibrationEnabled;
+        if (typeof saved.masterVolume === 'number') base.audio.masterVolume = saved.masterVolume;
+        if (typeof saved.fovChaseRest === 'number') {
+          base.camera.fovChaseRest = saved.fovChaseRest;
+          base.camera.fovChaseTop = saved.fovChaseRest + 20;
+        }
+        if (typeof saved.fovFarRest === 'number') {
+          base.camera.fovFarRest = saved.fovFarRest;
+          base.camera.fovFarTop = saved.fovFarRest + 18;
+        }
+        if (typeof saved.fovHood === 'number') base.camera.fovHood = saved.fovHood;
+        if (typeof saved.fovBumper === 'number') base.camera.fovBumper = saved.fovBumper;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return base;
+  }
+
+  private saveTuningConfig(): void {
+    try {
+      localStorage.setItem(
+        TUNING_KEY,
+        JSON.stringify({
+          preset: this.config.preset,
+          driveType: this.config.drivetrain.driveType,
+          steeringMode: this.config.controls.steeringMode,
+          sensitivity: this.config.controls.sensitivity,
+          deadZone: this.config.controls.deadZone,
+          frontGripScale: this.config.tyre.frontGripScale,
+          rearGripScale: this.config.tyre.rearGripScale,
+          peakSlipDeg: this.config.tyre.peakSlipDeg,
+          steeringAssist: this.config.assists.steeringAssist,
+          stabilityAssist: this.config.assists.stabilityAssist,
+          tractionControl: this.config.assists.tractionControl,
+          autoGearbox: this.config.assists.autoGearbox,
+          autoAccel: this.config.assists.autoAccel,
+          motionBlur: this.config.camera.motionBlur,
+          vibrationEnabled: this.config.controls.vibrationEnabled,
+          masterVolume: this.config.audio.masterVolume,
+          fovChaseRest: this.config.camera.fovChaseRest,
+          fovFarRest: this.config.camera.fovFarRest,
+          fovHood: this.config.camera.fovHood,
+          fovBumper: this.config.camera.fovBumper,
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private applyPreset(preset: HandlingPresetId): void {
+    const prevMode = this.config.controls.steeringMode;
+    const prevView = this.config.camera.view;
+    const prevVol = this.config.audio.masterVolume;
+    const prevVib = this.config.controls.vibrationEnabled;
+    const prevBlur = this.config.camera.motionBlur;
+    this.config = createPresetConfig(preset);
+    this.config.controls.steeringMode = prevMode;
+    this.config.camera.view = prevView;
+    this.config.audio.masterVolume = prevVol;
+    this.config.controls.vibrationEnabled = prevVib;
+    this.config.camera.motionBlur = prevBlur;
+    this.vehicle.setConfig(this.config);
+    this.controls.setConfig(this.config);
+    this.camCtrl.setConfig(this.config);
+    this.hud.setConfig(this.config);
+    this.saveTuningConfig();
+    this.hud.showAlert(`${preset.toUpperCase()} PRESET`, 'cyan', 1.1);
+  }
+
+  private setDriveType(driveType: DriveType): void {
+    this.config.drivetrain.driveType = driveType;
+    this.config.drivetrain.awdFrontSplit = driveType === 'AWD' ? 0.26 : driveType === 'FWD' ? 1.0 : 0.0;
+    this.hud.syncFromConfig();
+    this.saveTuningConfig();
+  }
+
+  private setSteeringMode(mode: SteeringMode): void {
+    this.controls.setSteeringMode(mode);
+    this.hud.syncFromConfig();
+    this.saveTuningConfig();
+  }
+
+  private applyConfigChanges(): void {
+    this.vibrationEnabled = this.config.controls.vibrationEnabled;
+    this.audio.setMasterVolume(this.config.audio.masterVolume);
+    this.hud.setVibrationEnabled(this.vibrationEnabled);
+    this.saveTuningConfig();
+  }
+
+  private toggleDebug(): void {
+    this.hud.setDebugVisible(!this.hud.isDebugVisible);
+  }
+
   private toggleVibration(): void {
     this.vibrationEnabled = !this.vibrationEnabled;
+    this.config.controls.vibrationEnabled = this.vibrationEnabled;
     try {
       localStorage.setItem(VIBRATION_KEY, this.vibrationEnabled ? '1' : '0');
     } catch {
       // ignore
     }
+    this.saveTuningConfig();
     this.hud.setVibrationEnabled(this.vibrationEnabled);
     if (this.vibrationEnabled) this.vibrate(25);
   }
@@ -735,6 +937,7 @@ export class GameEngine {
         p.tint = tint;
         if (tint === 1) this.pColor.setHex(0xb8c8d8);
         else if (tint === 2) this.pColor.setHex(0xccb89c);
+        else if (tint === 3) this.pColor.setHex(0x98ad72);
         else this.pColor.setHex(0xe8eef5);
         this.smokeInst.setColorAt(i, this.pColor);
         if (this.smokeInst.instanceColor) this.smokeInst.instanceColor.needsUpdate = true;
@@ -744,12 +947,13 @@ export class GameEngine {
   }
 
   private spawnSkidDecal(s: number, lateralX: number, yawOffset: number): void {
-    const f = this.track.getFrameAt(s);
+    const f = this.track.getFrameAt(s, this.tmpPos, this.tmpTan, this.tmpRight, this.tmpUp);
     this.pDummy.position
       .copy(f.pos)
       .addScaledVector(f.right, lateralX)
       .addScaledVector(f.up, 0.026);
-    this.tmpBasis.makeBasis(f.right, f.up, f.tangent.clone().negate());
+    this.tmpNegTan.copy(f.tangent).negate();
+    this.tmpBasis.makeBasis(f.right, f.up, this.tmpNegTan);
     this.pDummy.quaternion.setFromRotationMatrix(this.tmpBasis);
     this.pDummy.rotateY(yawOffset);
     this.pDummy.scale.set(1, 1, 1);
@@ -787,6 +991,9 @@ export class GameEngine {
       r.finishTime = 0;
       r.gear = 1;
       r.rpmNorm = 0.1;
+      if (r.isPlayer) {
+        this.vehicle.reset(slot.s, slot.x);
+      }
       this.placeRacerMesh(r);
     }
 
@@ -804,28 +1011,11 @@ export class GameEngine {
     this.lastPlayerRank = 3;
     this.lastAlertCooldown = 0;
     this.scrapeCooldown = 0;
-    this.camShake = 0;
     this.currentGhost = [];
     this.ghostRecordTimer = 0;
-    this.driftSlip = 0;
-    this.driftDuration = 0;
-    this.driftCombo = 0;
-    this.driftComboGrace = 0;
-    this.driftIntensity = 0;
     if (this.ghostVisual) this.ghostVisual.root.visible = false;
 
-    // Snap camera immediately behind player
-    this.track.getFrameAt(this.player.s, this.tmpPos, this.tmpTan, this.tmpRight, this.tmpUp);
-    this.camPos
-      .copy(this.tmpPos)
-      .addScaledVector(this.tmpRight, this.player.x)
-      .addScaledVector(this.tmpTan, -8.35)
-      .addScaledVector(this.tmpUp, 2.75);
-    this.camLook
-      .copy(this.tmpPos)
-      .addScaledVector(this.tmpRight, this.player.x)
-      .addScaledVector(this.tmpTan, 18)
-      .addScaledVector(this.tmpUp, 0.5);
+    this.camCtrl.snapBehind(this.track, this.vehicle.render);
   }
 
   private resize(): void {
@@ -842,8 +1032,6 @@ export class GameEngine {
     }
 
     this.camera.aspect = w / Math.max(1, h);
-    // Slightly widen base FOV in narrow portrait so side scenery + road lanes breathe nicely!
-    this.camera.fov = w < h ? 62 : 55;
     this.camera.updateProjectionMatrix();
 
     const fxRatio = Math.min(window.devicePixelRatio || 1, 2.0);
@@ -859,7 +1047,7 @@ export class GameEngine {
     this.countdownTimer = 3.2;
     this.lastCountdownStep = -1;
     this.hud.setMode('countdown');
-    this.hud.updateTelemetry(0, 3, 0, 1, 0.1, this.player.nitro, 0, 0, '01 / HARBOUR', 0);
+    this.hud.updateTelemetry(0, 3, this.vehicle.render, this.vehicle.wheels, 0, 0, '01 / HARBOUR', 0);
   }
 
   private returnToMenu(): void {
@@ -867,7 +1055,12 @@ export class GameEngine {
     this.mode = 'menu';
     this.hud.setMode('menu');
     this.hud.setBestTime(this.bestTime);
-    this.audio.updateContinuous(false, 0, 0, false, false, false);
+    this.silenceAudio();
+  }
+
+  private silenceAudio(): void {
+    this.audioFrame.active = false;
+    this.audio.update(this.audioFrame, 0.016);
   }
 
   private togglePause(): void {
@@ -875,8 +1068,9 @@ export class GameEngine {
       this.pausedFromMode = this.mode;
       this.mode = 'paused';
       this.hud.setMode('paused');
-      this.audio.updateContinuous(false, 0, 0, false, false, false);
+      this.silenceAudio();
     } else if (this.mode === 'paused') {
+      this.hud.closeSettings();
       this.resumeRace();
     }
   }
@@ -889,10 +1083,9 @@ export class GameEngine {
   }
 
   private cycleCamera(): void {
-    const order: CameraMode[] = ['chase', 'hood', 'far'];
-    const labels: Record<CameraMode, string> = { chase: 'CAM', hood: 'HOOD', far: 'FAR' };
-    this.camMode = order[(order.indexOf(this.camMode) + 1) % order.length];
-    this.hud.setCameraLabel(labels[this.camMode]);
+    this.camCtrl.cycleView();
+    this.hud.setCameraLabel(this.camCtrl.getLabel());
+    this.saveTuningConfig();
   }
 
   private toggleSound(): void {
@@ -901,203 +1094,117 @@ export class GameEngine {
     this.hud.setSoundMuted(this.audio.muted);
   }
 
-  private computeGearAndRpm(speedKmh: number, nitro: boolean): { gear: number; rpmNorm: number } {
-    let gear = 1;
-    for (let g = 1; g <= 7; g++) {
-      if (speedKmh >= GEAR_MAX_KMH[g - 1]) gear = g;
-    }
-    const low = GEAR_MAX_KMH[gear - 1];
-    const high = GEAR_MAX_KMH[gear];
-    const frac = THREE.MathUtils.clamp((speedKmh - low) / Math.max(1, high - low), 0, 1);
-    const rpmNorm = THREE.MathUtils.clamp(0.28 + frac * 0.72 + (nitro ? 0.08 : 0), 0.15, 1);
-    return { gear, rpmNorm };
-  }
-
-  private updatePlayerPhysics(dt: number): void {
+  private updatePlayerPhysics(dt: number, nowMs: number): void {
     const r = this.player;
-    const input = this.hud.input;
-    const frame = this.track.getFrameAt(r.s, this.tmpPos, this.tmpTan, this.tmpRight, this.tmpUp);
+    const ctrlInput = this.controls.sample(dt);
+    const snap = this.vehicle.update(dt, ctrlInput);
+    const ev = this.vehicle.events;
 
-    const steerInput = (input.right ? 1 : 0) - (input.left ? 1 : 0);
-    r.braking = input.brake;
+    // Sync Racer summary fields so AI, ghost, checkpoints, and VFX work seamlessly
+    r.s = snap.s;
+    r.x = snap.lat;
+    r.vx = snap.localVx;
+    r.speedMs = snap.speedMs;
+    r.yawOffset = snap.yawOffset;
+    r.roll = snap.bodyRoll;
+    r.steerVisual = THREE.MathUtils.clamp(snap.steerAngleRad / 0.32, -1.35, 1.35);
+    r.nitro = snap.nitroCharge;
+    r.nitroActive = snap.nitroActive;
+    r.braking = snap.brake > 0.12;
+    r.drifting = snap.drifting;
+    r.scraping = snap.scraping;
+    r.gear = snap.gear;
+    r.rpmNorm = snap.rpmNorm;
 
-    // Nitro consumes charge while held; refills passively over time and fast while drifting
-    const canNitro = input.nitro && r.nitro > 0.02 && !r.braking;
-    r.nitroActive = canNitro;
-    if (canNitro) {
-      r.nitro = Math.max(0, r.nitro - dt * 0.30);
-    } else {
-      r.nitro = Math.min(1, r.nitro + dt * 0.048);
-    }
+    // Dispatch audio events from the 120 Hz simulation
+    if (ev.shiftedUp || ev.shiftedDown) this.audio.playShift();
+    if (ev.bovTriggered) this.audio.playBlowOff(snap.boostBar);
+    if (ev.backfireTriggered) this.audio.playBackfire();
 
-    // Progressive real-racing Drift state: rear steps out and catches smoothly!
-    const wantsDrift = input.drift && r.speedMs > 22 && Math.abs(steerInput) > 0;
-    const targetSlip = wantsDrift ? steerInput * THREE.MathUtils.clamp(0.65 + (r.speedMs / 86) * 0.35, 0.5, 1.0) : 0;
-    const slipRate = wantsDrift ? 3.8 : 6.4; // smooth progressive breakaway + snappy controlled catch
-    this.driftSlip = THREE.MathUtils.lerp(this.driftSlip, targetSlip, Math.min(1, dt * slipRate));
-    this.driftIntensity = Math.min(1, Math.abs(this.driftSlip));
-    r.drifting = wantsDrift || this.driftIntensity > 0.24;
-
-    if (wantsDrift) {
-      this.driftDuration += dt;
-      this.driftComboGrace = 0.85;
-      const comboMult = Math.min(5, 1 + Math.floor(this.driftDuration / 0.75));
-      if (comboMult > this.driftCombo) {
-        this.driftCombo = comboMult;
-        this.hud.showAlert(`DRIFT x${this.driftCombo}`, 'cyan', 0.95);
-        this.vibrate(18);
-      }
-      r.nitro = Math.min(1, r.nitro + dt * (0.16 + this.driftCombo * 0.032));
-    } else if (this.driftCombo > 0) {
-      this.driftComboGrace -= dt;
-      if (this.driftComboGrace <= 0) {
-        // Bank clean drift exit combo bonus into Nitro!
-        const bonus = Math.min(0.28, this.driftCombo * 0.055);
-        r.nitro = Math.min(1, r.nitro + bonus);
-        if (this.driftCombo >= 2) {
-          this.hud.showAlert(`COMBO x${this.driftCombo} +N2O`, 'orange', 1.15);
-          this.vibrate([18, 28, 22]);
-        }
-        this.driftCombo = 0;
-        this.driftDuration = 0;
+    if (ev.landed) {
+      this.audio.playLanding(ev.landingImpact);
+      this.camCtrl.addImpactShake(ev.landingImpact * 0.45);
+      // Spawn landing dust burst around rear wheels
+      this.tmpCarRight.set(Math.cos(snap.heading), 0, -Math.sin(snap.heading));
+      for (const side of [-0.9, 0.9]) {
+        this.tmpSpawnPos.set(snap.wx + this.tmpCarRight.x * side, snap.wy + 0.18, snap.wz + this.tmpCarRight.z * side);
+        this.tmpSpawnVel.set((Math.random() - 0.5) * 3.5, 1.4 + Math.random() * 1.4, (Math.random() - 0.5) * 3.5);
+        this.spawnParticle(this.tmpSpawnPos, this.tmpSpawnVel, false, 1.3 + ev.landingImpact, 0.42, 2);
       }
     }
 
-    // Auto-acceleration to ~310 km/h (86.1 m/s); Nitro lifts top speed to ~342 km/h (95 m/s)
-    const maxNormalMs = 86.1;
-    const maxNitroMs = 95.0;
-    const targetTopMs = r.nitroActive ? maxNitroMs : maxNormalMs;
-
-    if (r.braking) {
-      r.speedMs = Math.max(12, r.speedMs - dt * 44);
-    } else {
-      const accelCurve = 1 - THREE.MathUtils.clamp(r.speedMs / targetTopMs, 0, 1) * 0.62;
-      const baseAccel = r.nitroActive ? 34.5 : 19.5;
-      if (r.speedMs < targetTopMs) {
-        r.speedMs = Math.min(targetTopMs, r.speedMs + baseAccel * accelCurve * dt);
-      } else {
-        r.speedMs = THREE.MathUtils.lerp(r.speedMs, targetTopMs, dt * 1.4);
-      }
-      // Small realistic speed scrub only while sliding hard
-      if (this.driftIntensity > 0.2) {
-        r.speedMs = Math.max(40, r.speedMs - dt * 2.1 * this.driftIntensity);
-      }
+    if (ev.driftComboTick) {
+      this.hud.showAlert(`DRIFT x${this.vehicle.driftCombo}`, 'cyan', 0.95);
+    } else if (this.vehicle.driftComboBankedBonus >= 2) {
+      this.hud.showAlert(`COMBO x${this.vehicle.driftComboBankedBonus} +N2O`, 'orange', 1.15);
     }
 
-    // Lateral steering + progressive drift authority + centrifugal curve push
-    const steerPower = 24.5 + this.driftIntensity * 10.5;
-    const curvePush = -frame.curvature * r.speedMs * r.speedMs * 0.032;
-    const targetVx =
-      steerInput * steerPower * (0.48 + 0.52 * (r.speedMs / maxNormalMs)) +
-      this.driftSlip * 4.2 +
-      curvePush * (0.35 - this.driftIntensity * 0.08);
-    const grip = THREE.MathUtils.lerp(9.6, 3.9, this.driftIntensity);
-    r.vx = THREE.MathUtils.lerp(r.vx, targetVx, Math.min(1, dt * grip));
-    r.x += r.vx * dt;
-    r.s += r.speedMs * dt;
-
-    // Smooth visual steer, progressive rear yaw slip, body roll, and light drift shake
-    r.steerVisual = THREE.MathUtils.lerp(r.steerVisual, steerInput, Math.min(1, dt * 10));
-    const targetYaw = -this.driftSlip * 0.34 - r.vx * 0.009;
-    r.yawOffset = THREE.MathUtils.lerp(r.yawOffset, targetYaw, Math.min(1, dt * 9));
-    r.roll = THREE.MathUtils.lerp(
-      r.roll,
-      steerInput * 0.048 + this.driftSlip * 0.068,
-      Math.min(1, dt * 9)
-    );
-    if (this.driftIntensity > 0.35 && !this.reducedMotion) {
-      this.camShake = Math.max(this.camShake, this.driftIntensity * 0.075);
-    }
-
-    // Guardrail collision & scrape sparks
-    r.scraping = false;
-    if (Math.abs(r.x) > RAIL_LIMIT) {
-      const side = Math.sign(r.x);
-      r.x = side * RAIL_LIMIT;
-      r.vx = -side * Math.max(3.5, Math.abs(r.vx) * 0.32);
-      r.speedMs = Math.max(24, r.speedMs - dt * 18);
-      r.scraping = true;
-      this.camShake = Math.max(this.camShake, 0.24);
-
+    // Wall impact & scrape sparks (zero allocations)
+    if (ev.wallImpact) {
+      const intensity = THREE.MathUtils.clamp(ev.wallImpactSpeed / 12, 0.25, 1.0);
+      this.audio.playCollision(intensity);
+      this.camCtrl.addImpactShake(intensity * 0.55);
       if (this.scrapeCooldown <= 0) {
-        this.hud.showAlert('GUARDRAIL SCRAPE', 'cyan', 1.15);
-        this.vibrate(40);
-        this.scrapeCooldown = 1.25;
+        this.hud.showAlert('GUARDRAIL SCRAPE', 'cyan', 1.1);
+        this.scrapeCooldown = 1.15;
       }
-
-      // Sparks from guardrail contact
-      const spPos = frame.pos
-        .clone()
-        .addScaledVector(frame.right, side * (RAIL_LIMIT + 0.85))
-        .addScaledVector(frame.up, 0.65);
+    }
+    if (ev.scrapingWall) {
+      this.camCtrl.addImpactShake(0.18);
+      this.track.getFrameAt(snap.s, this.tmpPos, this.tmpTan, this.tmpRight, this.tmpUp);
+      const side = snap.wallSide || 1;
+      this.tmpSpawnPos
+        .copy(this.tmpPos)
+        .addScaledVector(this.tmpRight, side * (RAIL_LIMIT + 0.8))
+        .addScaledVector(this.tmpUp, 0.62);
       for (let k = 0; k < 2; k++) {
-        this.spawnParticle(
-          spPos,
-          frame.tangent.clone().multiplyScalar(-r.speedMs * 0.25).addScaledVector(frame.right, -side * (2 + Math.random() * 4)).add(new THREE.Vector3(0, 1.5 + Math.random() * 2.5, 0)),
-          true,
-          0.42 + Math.random() * 0.35,
-          0.22 + Math.random() * 0.14
-        );
+        this.tmpSpawnVel
+          .copy(this.tmpTan)
+          .multiplyScalar(-snap.speedMs * 0.25)
+          .addScaledVector(this.tmpRight, -side * (2 + Math.random() * 3.8));
+        this.tmpSpawnVel.y += 1.4 + Math.random() * 2.2;
+        this.spawnParticle(this.tmpSpawnPos, this.tmpSpawnVel, true, 0.45, 0.24 + Math.random() * 0.14);
       }
     }
 
-    // Drift tire smoke puffs
-    if (r.drifting && r.speedMs > 28) {
-      for (const side of [-0.95, 0.95]) {
-        if (Math.random() < 0.72) {
-          const pPos = frame.pos
-            .clone()
-            .addScaledVector(frame.right, r.x + side)
-            .addScaledVector(frame.tangent, -1.5)
-            .addScaledVector(frame.up, 0.28);
-          this.spawnParticle(
-            pPos,
-            frame.tangent.clone().multiplyScalar(-r.speedMs * 0.12).add(new THREE.Vector3((Math.random() - 0.5) * 1.4, 0.95, (Math.random() - 0.5) * 1.4)),
-            false,
-            1.15 + Math.random() * 0.95,
-            0.42 + Math.random() * 0.22,
-            0
+    // Dispatch haptic rhythm pulses (cooldown-gated inside ControlsManager!)
+    this.controls.dispatchHaptics(snap, ev, nowMs);
+
+    // Surface-driven tyre smoke / wet spray / gravel-dirt dust
+    this.tmpCarFwd.set(-Math.sin(snap.heading), 0, -Math.cos(snap.heading));
+    this.tmpCarRight.set(Math.cos(snap.heading), 0, -Math.sin(snap.heading));
+    const rSurf = SURFACES[snap.rearSurface];
+    const slipEmit = snap.rearSlipMax > 0.72 || snap.drifting || (snap.rearSurface !== 'tarmac' && snap.speedMs > 18);
+    if (slipEmit && snap.speedMs > 10 && !snap.airborne) {
+      this.sprayCooldown = Math.max(0, this.sprayCooldown - dt);
+      if (this.sprayCooldown <= 0) {
+        const tint = rSurf.particleTint;
+        const sizeBase = 0.85 + Math.min(1, snap.rearSlipMax) * 0.85;
+        for (const side of [-0.92, 0.92]) {
+          this.tmpSpawnPos.set(
+            snap.wx + this.tmpCarRight.x * side - this.tmpCarFwd.x * 1.45,
+            snap.wy + 0.26,
+            snap.wz + this.tmpCarRight.z * side - this.tmpCarFwd.z * 1.45
           );
+          this.tmpSpawnVel.set(
+            -this.tmpCarFwd.x * snap.speedMs * 0.08 + (Math.random() - 0.5) * 1.3,
+            0.85 + Math.random() * 0.65,
+            -this.tmpCarFwd.z * snap.speedMs * 0.08 + (Math.random() - 0.5) * 1.3
+          );
+          this.spawnParticle(this.tmpSpawnPos, this.tmpSpawnVel, false, sizeBase * (0.7 + Math.random() * 0.45), 0.36 + Math.random() * 0.2, tint);
         }
+        this.sprayCooldown = snap.drifting ? 0.032 : 0.058;
       }
     }
 
-    // Persistent road skid mark decals during drift or hard braking
+    // Persistent road skid mark decals on high slip / drift / hard brake
     this.skidCooldown = Math.max(0, this.skidCooldown - dt);
-    if ((r.drifting || (r.braking && r.speedMs > 26)) && this.skidCooldown <= 0) {
-      this.spawnSkidDecal(r.s - 1.25, r.x - 0.94, r.yawOffset);
-      this.spawnSkidDecal(r.s - 1.25, r.x + 0.94, r.yawOffset);
-      this.skidCooldown = 0.032;
-    }
-
-    // High-speed wet-road tire water spray behind rear wheels
-    this.sprayCooldown = Math.max(0, this.sprayCooldown - dt);
-    if (r.speedMs > 38 && this.sprayCooldown <= 0) {
-      for (const side of [-0.96, 0.96]) {
-        const spPos = frame.pos
-          .clone()
-          .addScaledVector(frame.right, r.x + side)
-          .addScaledVector(frame.tangent, -1.85)
-          .addScaledVector(frame.up, 0.24);
-        this.spawnParticle(
-          spPos,
-          frame.tangent.clone().multiplyScalar(-r.speedMs * 0.08).add(new THREE.Vector3((Math.random() - 0.5) * 0.9, 0.75 + Math.random() * 0.6, (Math.random() - 0.5) * 0.9)),
-          false,
-          0.95 + Math.random() * 0.65,
-          0.26 + Math.random() * 0.14,
-          1
-        );
+    if (!snap.airborne && (snap.drifting || snap.rearSlipMax > 0.92 || (snap.brake > 0.5 && snap.speedMs > 20)) && this.skidCooldown <= 0) {
+      if (snap.rearSurface === 'tarmac' || snap.rearSurface === 'wet') {
+        this.spawnSkidDecal(snap.s - 1.25, snap.lat - 0.92, snap.yawOffset);
+        this.spawnSkidDecal(snap.s - 1.25, snap.lat + 0.92, snap.yawOffset);
+        this.skidCooldown = 0.032;
       }
-      this.sprayCooldown = 0.055;
-    }
-
-    // Gear shift check + audio pop
-    const oldGear = r.gear;
-    const gr = this.computeGearAndRpm(r.speedMs * 3.6, r.nitroActive);
-    r.gear = gr.gear;
-    r.rpmNorm = gr.rpmNorm;
-    if (r.gear > oldGear) {
-      this.audio.playShift();
     }
   }
 
@@ -1126,7 +1233,7 @@ export class GameEngine {
       // Gentle rubber-banding keeps the pack competitive and exciting!
       const deltaS = playerS - r.s;
       const rubber = THREE.MathUtils.clamp(deltaS * 0.0022, -0.09, 0.14);
-      const curveSlow = Math.min(0.12, Math.abs(frame.curvature) * 18);
+      const curveSlow = Math.min(0.14, Math.abs(frame.curvature) * 18);
       const targetSpeed = (82.0 * r.basePace * (1 + rubber)) * (1 - curveSlow);
 
       r.speedMs = THREE.MathUtils.lerp(r.speedMs, THREE.MathUtils.clamp(targetSpeed, 48, 89), dt * 1.6);
@@ -1138,7 +1245,7 @@ export class GameEngine {
       r.steerVisual = THREE.MathUtils.clamp(r.vx * 0.08, -1, 1);
       r.yawOffset = -r.vx * 0.015;
       r.roll = r.vx * 0.005;
-      r.nitroActive = deltaS > 40 && Math.random() < 0.02 ? true : deltaS > 45;
+      r.nitroActive = deltaS > 45;
       r.braking = curveSlow > 0.08;
     }
   }
@@ -1159,23 +1266,25 @@ export class GameEngine {
           b.vx -= pushX * 4.2;
 
           if (a.isPlayer || b.isPlayer) {
-            this.player.speedMs = Math.max(22, this.player.speedMs - 2.6);
-            this.camShake = Math.max(this.camShake, 0.36);
-            const midPos = a.visual.root.position.clone().lerp(b.visual.root.position, 0.5).add(new THREE.Vector3(0, 0.55, 0));
-            for (let k = 0; k < 6; k++) {
-              this.spawnParticle(
-                midPos,
-                new THREE.Vector3((Math.random() - 0.5) * 9, 2.5 + Math.random() * 4.5, (Math.random() - 0.5) * 9),
-                true,
-                0.5,
-                0.28 + Math.random() * 0.16
-              );
+            const sign = a.isPlayer ? pushX : -pushX;
+            this.track.getFrameAt(this.player.s, this.tmpPos, this.tmpTan, this.tmpRight, this.tmpUp);
+            this.vehicle.applyCarCollision(
+              this.tmpRight.x * sign * 6200,
+              this.tmpRight.z * sign * 6200,
+              2.2,
+              5.5
+            );
+            this.camCtrl.addImpactShake(0.36);
+            this.tmpSpawnPos.copy(a.visual.root.position).lerp(b.visual.root.position, 0.5);
+            this.tmpSpawnPos.y += 0.55;
+            for (let k = 0; k < 5; k++) {
+              this.tmpSpawnVel.set((Math.random() - 0.5) * 9, 2.5 + Math.random() * 4.5, (Math.random() - 0.5) * 9);
+              this.spawnParticle(this.tmpSpawnPos, this.tmpSpawnVel, true, 0.5, 0.28 + Math.random() * 0.16);
             }
             if (this.lastAlertCooldown <= 0) {
-              this.hud.showAlert('COLLISION', 'orange', 1.25);
-              this.audio.playCollision(0.9);
-              this.vibrate([55, 25, 45]);
-              this.lastAlertCooldown = 0.7;
+              this.hud.showAlert('COLLISION', 'orange', 1.2);
+              this.audio.playCollision(0.85);
+              this.lastAlertCooldown = 0.72;
             }
           }
         }
@@ -1185,12 +1294,23 @@ export class GameEngine {
 
   private placeRacerMesh(r: Racer): void {
     this.track.getFrameAt(r.s, this.tmpPos, this.tmpTan, this.tmpRight, this.tmpUp);
-    r.visual.root.position.copy(this.tmpPos).addScaledVector(this.tmpRight, r.x);
-    this.tmpBasis.makeBasis(this.tmpRight, this.tmpUp, this.tmpTan.clone().negate());
-    r.visual.root.quaternion.setFromRotationMatrix(this.tmpBasis);
-    r.visual.root.rotateY(r.yawOffset);
-    r.visual.bodyTilt.rotation.z = r.roll;
-    r.visual.bodyTilt.rotation.x = r.braking ? 0.022 : r.nitroActive ? -0.018 : 0;
+    this.tmpNegTan.copy(this.tmpTan).negate();
+    this.tmpBasis.makeBasis(this.tmpRight, this.tmpUp, this.tmpNegTan);
+    if (r.isPlayer) {
+      const snap = this.vehicle.render;
+      r.visual.root.position.set(snap.wx, snap.wy + snap.bodyHeave, snap.wz);
+      r.visual.root.quaternion.setFromRotationMatrix(this.tmpBasis);
+      r.visual.root.rotateY(snap.yawOffset);
+      // Real suspension pitch (dive under braking / squat on launch) & roll in corners!
+      r.visual.bodyTilt.rotation.z = -snap.bodyRoll;
+      r.visual.bodyTilt.rotation.x = snap.bodyPitch;
+    } else {
+      r.visual.root.position.copy(this.tmpPos).addScaledVector(this.tmpRight, r.x);
+      r.visual.root.quaternion.setFromRotationMatrix(this.tmpBasis);
+      r.visual.root.rotateY(r.yawOffset);
+      r.visual.bodyTilt.rotation.z = r.roll;
+      r.visual.bodyTilt.rotation.x = r.braking ? 0.022 : r.nitroActive ? -0.018 : 0;
+    }
   }
 
   private getPlayerRank(): number {
@@ -1262,7 +1382,7 @@ export class GameEngine {
       const basePos = this.camera.position;
       const speedShift = this.player.speedMs * 0.28 + 18;
       this.pDir.set(-0.14, -1.0, 0.22).normalize();
-      const rainQuat = this.pDummy.quaternion.setFromUnitVectors(this.pUp, this.pDir).clone();
+      this.tmpRainQuat.setFromUnitVectors(this.pUp, this.pDir);
 
       for (let i = 0; i < RAIN_COUNT; i++) {
         const bi = i * 3;
@@ -1275,7 +1395,7 @@ export class GameEngine {
           basePos.y + this.rainOffsets[bi + 1],
           basePos.z - 22 + this.rainOffsets[bi + 2]
         );
-        this.pDummy.quaternion.copy(rainQuat);
+        this.pDummy.quaternion.copy(this.tmpRainQuat);
         this.pDummy.scale.set(1, 0.8 + (this.player.speedMs / 95) * 0.9, 1);
         this.pDummy.updateMatrix();
         this.rainInst.setMatrixAt(i, this.pDummy.matrix);
@@ -1309,84 +1429,11 @@ export class GameEngine {
   }
 
   private updateCamera(dt: number): void {
-    const p = this.player;
-    this.track.getFrameAt(p.s, this.tmpPos, this.tmpTan, this.tmpRight, this.tmpUp);
-    this.tmpCarPos.copy(this.tmpPos).addScaledVector(this.tmpRight, p.x);
-
     if (this.mode === 'menu') {
-      // Centered hero showcase camera framing full supercar cleanly above START RACE button
-      const angle = Math.sin(this.menuTime * 0.28) * 0.12;
-      const dist = 8.35;
-      const side = Math.sin(angle) * dist;
-      const back = -Math.cos(angle) * dist;
-      this.tmpTargetPos
-        .copy(this.tmpCarPos)
-        .addScaledVector(this.tmpRight, side)
-        .addScaledVector(this.tmpTan, back)
-        .addScaledVector(this.tmpUp, 2.75 + Math.sin(this.menuTime * 0.45) * 0.1);
-      this.tmpTargetLook
-        .copy(this.tmpCarPos)
-        .addScaledVector(this.tmpTan, 16)
-        .addScaledVector(this.tmpUp, 0.35);
-      this.camPos.lerp(this.tmpTargetPos, Math.min(1, dt * 4));
-      this.camLook.lerp(this.tmpTargetLook, Math.min(1, dt * 5));
-      this.camera.position.copy(this.camPos);
-      this.camera.lookAt(this.camLook);
+      this.camCtrl.updateMenu(dt, this.menuTime, this.track, this.vehicle.render);
       return;
     }
-
-    const speedNorm = THREE.MathUtils.clamp(p.speedMs / 90, 0, 1);
-    const isPortrait = this.camera.aspect < 1;
-    const baseFov = isPortrait ? 62 : 54;
-    const targetFov = baseFov + speedNorm * 15 + (p.nitroActive ? 8 : 0);
-    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, Math.min(1, dt * 6));
-    this.camera.updateProjectionMatrix();
-
-    if (this.camMode === 'hood') {
-      this.tmpTargetPos
-        .copy(this.tmpCarPos)
-        .addScaledVector(this.tmpTan, 0.95)
-        .addScaledVector(this.tmpUp, 1.24);
-      this.tmpTargetLook
-        .copy(this.tmpCarPos)
-        .addScaledVector(this.tmpTan, 34)
-        .addScaledVector(this.tmpUp, 0.9);
-    } else if (this.camMode === 'far') {
-      this.tmpTargetPos
-        .copy(this.tmpCarPos)
-        .addScaledVector(this.tmpTan, -(10.2 + speedNorm * 1.1))
-        .addScaledVector(this.tmpRight, -p.vx * 0.08)
-        .addScaledVector(this.tmpUp, 4.1);
-      this.tmpTargetLook
-        .copy(this.tmpCarPos)
-        .addScaledVector(this.tmpTan, 22)
-        .addScaledVector(this.tmpUp, 0.75);
-    } else {
-      // Hero chase camera (matches reference portrait proportions at both 0 and 310 km/h!)
-      const baseDist = isPortrait ? 8.15 : 6.45;
-      this.tmpTargetPos
-        .copy(this.tmpCarPos)
-        .addScaledVector(this.tmpTan, -(baseDist + speedNorm * 0.6 + (p.nitroActive ? 0.5 : 0)))
-        .addScaledVector(this.tmpRight, -p.vx * 0.065)
-        .addScaledVector(this.tmpUp, isPortrait ? 2.68 : 2.38);
-      this.tmpTargetLook
-        .copy(this.tmpCarPos)
-        .addScaledVector(this.tmpTan, 20)
-        .addScaledVector(this.tmpUp, isPortrait ? 0.6 : 1.05);
-    }
-
-    const follow = this.camMode === 'hood' ? 28 : 11.5;
-    this.camPos.lerp(this.tmpTargetPos, Math.min(1, dt * follow));
-    this.camLook.lerp(this.tmpTargetLook, Math.min(1, dt * 14));
-
-    this.camera.position.copy(this.camPos);
-    if (this.camShake > 0.005 && !this.reducedMotion) {
-      const mag = this.camShake * 0.45;
-      this.camera.position.x += (Math.random() - 0.5) * mag;
-      this.camera.position.y += (Math.random() - 0.5) * mag;
-      this.camShake = Math.max(0, this.camShake - dt * 1.8);
-    }
-    this.camera.lookAt(this.camLook);
+    this.camCtrl.update(dt, this.track, this.vehicle.render, this.reducedMotion);
   }
 
   private updateTunnelAtmosphere(dt: number): void {
@@ -1396,8 +1443,8 @@ export class GameEngine {
 
     const targetFogDensity = inTunnel ? 0.0028 : 0.00072;
     this.fog.density = THREE.MathUtils.lerp(this.fog.density, targetFogDensity, Math.min(1, dt * 4));
-    const targetFogColor = inTunnel ? new THREE.Color(0x0d1724) : new THREE.Color(0xcab59c);
-    this.fog.color.lerp(targetFogColor, Math.min(1, dt * 4));
+    this.tmpFogColor.setHex(inTunnel ? 0x0d1724 : 0xcab59c);
+    this.fog.color.lerp(this.tmpFogColor, Math.min(1, dt * 4));
 
     this.hemiLight.intensity = THREE.MathUtils.lerp(this.hemiLight.intensity, inTunnel ? 0.42 : 0.78, dt * 4);
     this.sunLight.intensity = THREE.MathUtils.lerp(this.sunLight.intensity, inTunnel ? 0.18 : 1.95, dt * 4);
@@ -1409,8 +1456,9 @@ export class GameEngine {
     const targetNeon = inTunnel ? 44 : 0;
     this.tunnelGlowLight.intensity = THREE.MathUtils.lerp(this.tunnelGlowLight.intensity, targetNeon, dt * 6);
     this.tunnelWarmLight.intensity = THREE.MathUtils.lerp(this.tunnelWarmLight.intensity, targetNeon * 0.85, dt * 6);
-    this.tunnelGlowLight.position.copy(this.player.visual.root.position).add(new THREE.Vector3(-4, 5.5, 2));
-    this.tunnelWarmLight.position.copy(this.player.visual.root.position).add(new THREE.Vector3(4, 3.2, -3));
+    const cp = this.player.visual.root.position;
+    this.tunnelGlowLight.position.set(cp.x - 4, cp.y + 5.5, cp.z + 2);
+    this.tunnelWarmLight.position.set(cp.x + 4, cp.y + 3.2, cp.z - 3);
   }
 
   private drawSpeedFx(dt: number): void {
@@ -1419,7 +1467,7 @@ export class GameEngine {
     const ctx = this.fxCtx;
     ctx.clearRect(0, 0, w, h);
 
-    if (this.mode !== 'racing' || this.reducedMotion) return;
+    if (this.mode !== 'racing' || this.reducedMotion || !this.config.camera.motionBlur) return;
     const kmh = this.player.speedMs * 3.6;
     const intensity = THREE.MathUtils.clamp((kmh - 150) / 170, 0, 1);
     const nitroBoost = this.player.nitroActive ? 0.55 : 0;
@@ -1503,7 +1551,8 @@ export class GameEngine {
     this.track.getFrameAt(gs, this.tmpPos, this.tmpTan, this.tmpRight, this.tmpUp);
     this.ghostVisual.root.visible = true;
     this.ghostVisual.root.position.copy(this.tmpPos).addScaledVector(this.tmpRight, gx);
-    this.tmpBasis.makeBasis(this.tmpRight, this.tmpUp, this.tmpTan.clone().negate());
+    this.tmpNegTan.copy(this.tmpTan).negate();
+    this.tmpBasis.makeBasis(this.tmpRight, this.tmpUp, this.tmpNegTan);
     this.ghostVisual.root.quaternion.setFromRotationMatrix(this.tmpBasis);
     this.ghostVisual.root.rotateY(gy);
     this.ghostVisual.updateEffects(dt, 72, 0, false, false, this.globalTime);
@@ -1567,7 +1616,22 @@ export class GameEngine {
           this.hud.setMode('racing');
         }
       }
-      // Revving idle effect during countdown
+      // Subtle idle rev sound during countdown
+      this.audioFrame.active = true;
+      this.audioFrame.rpm = this.config.drivetrain.idleRpm + Math.sin(this.globalTime * 14) * 90;
+      this.audioFrame.rpmNorm = 0.08 + Math.max(0, Math.sin(this.globalTime * 3.1)) * 0.06;
+      this.audioFrame.speedMs = 0;
+      this.audioFrame.throttle = 0.25;
+      this.audioFrame.boostBar = 0;
+      this.audioFrame.nitroActive = false;
+      this.audioFrame.frontSlipNorm = 0;
+      this.audioFrame.rearSlipNorm = 0;
+      this.audioFrame.frontSurface = 'tarmac';
+      this.audioFrame.rearSurface = 'tarmac';
+      this.audioFrame.scraping = false;
+      this.audioFrame.airborne = false;
+      this.audio.update(this.audioFrame, dt);
+
       for (const r of this.racers) {
         r.visual.updateEffects(dt, 0, 0, false, false, this.globalTime);
       }
@@ -1576,7 +1640,7 @@ export class GameEngine {
       this.lastAlertCooldown = Math.max(0, this.lastAlertCooldown - dt);
       this.scrapeCooldown = Math.max(0, this.scrapeCooldown - dt);
 
-      this.updatePlayerPhysics(dt);
+      this.updatePlayerPhysics(dt, nowMs);
       this.updateAiPhysics(dt);
       this.resolveCollisions();
       this.updateGhost(dt);
@@ -1608,7 +1672,7 @@ export class GameEngine {
         this.hud.showAlert(`OVERTAKE +${this.lastPlayerRank - rank}`, 'cyan', 1.45);
         this.audio.playOvertake();
         this.vibrate([20, 20, 30]);
-        this.player.nitro = Math.min(1, this.player.nitro + 0.14);
+        this.vehicle.nitroCharge = Math.min(1, this.vehicle.nitroCharge + 0.14);
       }
       this.lastPlayerRank = rank;
 
@@ -1633,8 +1697,9 @@ export class GameEngine {
         this.hud.setMode('finished');
         this.audio.playFinish();
         this.vibrate([50, 30, 50, 30, 100]);
-        this.audio.updateContinuous(false, 0, 0, false, false, false, 0);
+        this.silenceAudio();
       } else {
+        const snap = this.vehicle.render;
         const zoneNames: Record<string, string> = {
           HARBOUR: 'HARBOUR',
           TUNNEL: 'NEON TUNNEL',
@@ -1643,28 +1708,33 @@ export class GameEngine {
           SUMMIT: 'MOUNTAIN PASS',
           FINISH: 'FINISH SPRINT',
         };
-        const currentZone = this.track.getFrameAt(this.player.s).zone;
+        const currentZone = this.track.getFrameAt(this.player.s, this.tmpPos, this.tmpTan, this.tmpRight, this.tmpUp).zone;
         this.hud.updateTelemetry(
           dt,
           rank,
-          this.player.speedMs * 3.6,
-          this.player.gear,
-          this.player.rpmNorm,
-          this.player.nitro,
-          this.track.getProgress(this.player.s),
+          snap,
+          this.vehicle.wheels,
+          this.track.getProgress(snap.s),
           this.passedCheckpoints,
           zoneNames[currentZone] ?? 'SKYLINE RUSH',
           this.raceTime
         );
-        this.audio.updateContinuous(
-          true,
-          this.player.rpmNorm,
-          THREE.MathUtils.clamp(this.player.speedMs / 92, 0, 1),
-          this.player.drifting,
-          this.player.nitroActive,
-          this.player.scraping,
-          this.driftIntensity
-        );
+
+        // Update 3-layer Web Audio engine with zero allocations
+        this.audioFrame.active = true;
+        this.audioFrame.rpm = snap.rpm;
+        this.audioFrame.rpmNorm = snap.rpmNorm;
+        this.audioFrame.speedMs = snap.speedMs;
+        this.audioFrame.throttle = snap.throttle;
+        this.audioFrame.boostBar = snap.boostBar;
+        this.audioFrame.nitroActive = snap.nitroActive;
+        this.audioFrame.frontSlipNorm = snap.frontSlipMax;
+        this.audioFrame.rearSlipNorm = snap.rearSlipMax;
+        this.audioFrame.frontSurface = snap.frontSurface;
+        this.audioFrame.rearSurface = snap.rearSurface;
+        this.audioFrame.scraping = snap.scraping;
+        this.audioFrame.airborne = snap.airborne;
+        this.audio.update(this.audioFrame, dt);
       }
     }
 
@@ -1677,12 +1747,13 @@ export class GameEngine {
       // Ultra-crisp fast direct path for Low quality on budget phones
       this.renderer.render(this.scene, this.camera);
     } else {
-      // Subtle edge-only motion blur & chroma so center car and road stay razor-sharp
+      // Subtle edge-only motion blur & chroma (respects Motion Blur setting!)
+      const allowBlur = this.mode === 'racing' && !this.reducedMotion && this.config.camera.motionBlur;
       const speedKmh = this.player.speedMs * 3.6;
-      const speedBlur = this.mode === 'racing' && !this.reducedMotion
+      const speedBlur = allowBlur
         ? THREE.MathUtils.clamp((speedKmh - 190) / 155, 0, 1) * 0.018 + (this.player.nitroActive ? 0.016 : 0)
         : 0;
-      const chroma = this.mode === 'racing' && !this.reducedMotion
+      const chroma = allowBlur
         ? THREE.MathUtils.clamp((speedKmh - 220) / 130, 0, 1) * 0.004 + (this.player.nitroActive ? 0.006 : 0)
         : 0;
       this.gradePass.uniforms.uBlurAmount.value = speedBlur;
@@ -1700,6 +1771,7 @@ export class GameEngine {
 
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
+    this.controls.dispose();
     this.composer.dispose();
     this.renderer.dispose();
   }

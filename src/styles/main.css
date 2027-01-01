@@ -1000,3 +1000,234 @@
     transition-duration: 0.08s;
   }
 }
+
+/* ---------- Forza Physics HUD Additions ---------- */
+.hud-surface {
+  font-size: 0.72rem;
+  letter-spacing: 0.14em;
+  padding: 1px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(11, 18, 30, 0.7);
+  color: rgba(255, 240, 210, 0.92);
+  transform: skewX(var(--skew));
+}
+
+.hud-actions .slant-btn.is-active-dbg {
+  background: var(--accent-cyan);
+  color: #08121f;
+  border-color: var(--accent-cyan);
+}
+
+.debug-overlay {
+  position: absolute;
+  top: calc(var(--safe-top) + 98px);
+  left: calc(var(--safe-left) + 12px);
+  right: calc(var(--safe-right) + 12px);
+  max-width: 480px;
+  margin: 0;
+  padding: 8px 10px;
+  background: rgba(6, 11, 20, 0.84);
+  border: 1px solid rgba(36, 240, 255, 0.42);
+  color: #d9f8ff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: clamp(0.62rem, 2.25vw, 0.72rem);
+  line-height: 1.38;
+  white-space: pre-wrap;
+  pointer-events: none;
+  z-index: 12;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.hud-mid-strip {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.hud-mid-strip .speed-cluster {
+  margin-left: auto;
+}
+
+.tilt-cal-pill {
+  pointer-events: auto;
+  min-block-size: 38px;
+  font-size: 0.78rem;
+  border-color: rgba(36, 240, 255, 0.45);
+  color: var(--accent-cyan);
+}
+
+.btn-steer-group {
+  display: flex;
+  gap: 10px;
+}
+
+.btn-steer-group[hidden],
+.steer-slider-wrap[hidden],
+.shift-row[hidden],
+.ctrl-btn[hidden],
+.tilt-cal-pill[hidden] {
+  display: none !important;
+}
+
+.steer-slider-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: clamp(142px, 42vw, 198px);
+  padding: 10px 12px 8px;
+  background: var(--bg-panel);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  transform: skewX(var(--skew));
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.steer-slider {
+  width: 100%;
+  accent-color: var(--accent-cyan);
+  height: 28px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.steer-slider-label {
+  transform: skewX(var(--unskew));
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--text-muted);
+}
+
+.controls-right-top {
+  display: flex;
+  gap: 10px;
+}
+
+.shift-row {
+  display: flex;
+  gap: 8px;
+  margin-left: 6px;
+}
+
+.ctrl-btn-shift {
+  min-inline-size: 48px;
+  min-block-size: 54px;
+  font-size: 1.45rem;
+}
+
+.ctrl-btn-gas {
+  border-color: rgba(52, 232, 134, 0.48);
+  background: rgba(16, 48, 34, 0.82);
+}
+
+.ctrl-btn-gas.is-pressed {
+  background: #34e886;
+  color: #071910;
+  border-color: #82ffba;
+}
+
+/* ---------- Tuning & Settings Modal ---------- */
+.settings-card {
+  max-width: 440px;
+  max-height: 86dvh;
+  padding: 18px 18px 16px;
+  gap: 12px;
+}
+
+.settings-scroll {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.setting-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.setting-heading {
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent-cyan);
+}
+
+.pill-row {
+  display: flex;
+  gap: 4px;
+  background: rgba(6, 11, 20, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 3px;
+}
+
+.pill-row .opt-pill {
+  padding: 7px 6px;
+  border-radius: 2px;
+}
+
+.small-btn {
+  min-block-size: 38px;
+  font-size: 0.86rem;
+  margin-top: 2px;
+}
+
+.slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: 'Inter', system-ui, sans-serif;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.slider-row > span {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.slider-row strong {
+  color: var(--text-main);
+  font-variant-numeric: tabular-nums;
+}
+
+.slider-row input[type='range'] {
+  width: 100%;
+  accent-color: var(--accent-orange-bright);
+  height: 22px;
+}
+
+.toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.toggle-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-family: 'Inter', system-ui, sans-serif;
+  font-size: 0.75rem;
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.toggle-chip input {
+  accent-color: var(--accent-cyan);
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+
