@@ -63,6 +63,25 @@ async function fetchCarGltfWithRetry(retries = 3): Promise<GLTF> {
   throw lastErr;
 }
 
+const gltfCacheByPath = new Map<string, Promise<GLTF>>();
+
+async function fetchGltfUrlWithRetry(url: string, retries = 3): Promise<GLTF> {
+  const loader = new GLTFLoader();
+  loader.setMeshoptDecoder(MeshoptDecoder);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      return await loader.loadAsync(url);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries - 1) {
+        await new Promise((res) => setTimeout(res, 600 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export function loadCarAsset(): Promise<GLTF> {
   if (!sharedGltfPromise) {
     sharedGltfPromise = fetchCarGltfWithRetry(3).catch((err) => {
@@ -71,6 +90,22 @@ export function loadCarAsset(): Promise<GLTF> {
     });
   }
   return sharedGltfPromise;
+}
+
+export function loadCarAssetByPath(modelPath: string): Promise<GLTF> {
+  if (modelPath === 'models/orange-track-special.glb') {
+    return loadCarAsset();
+  }
+  const url = `${import.meta.env.BASE_URL}${modelPath}`;
+  let p = gltfCacheByPath.get(url);
+  if (!p) {
+    p = fetchGltfUrlWithRetry(url, 3).catch((err) => {
+      gltfCacheByPath.delete(url);
+      throw err;
+    });
+    gltfCacheByPath.set(url, p);
+  }
+  return p;
 }
 
 // Create layered electric-blue additive nitro flame cones pointing +Z (rear of rotated car)
@@ -513,6 +548,178 @@ export function buildCarFromGltf(
     activeLod,
     setLod,
     mixer,
+    updateEffects,
+  };
+}
+
+/**
+ * Builds the 2021 Lamborghini Countach LPI 800-4 from `public/models/countach.glb`.
+ * The GLB is already scaled to real length (4.87 m), grounded at Y=0, facing -Z,
+ * with front wheels straightened and split into `wheel_pivot_FL/FR` -> `wheel_spin_*`.
+ */
+export function buildCountachFromGltf(
+  gltf: GLTF,
+  livery: CarLivery,
+  textures: GameTextures,
+  maxAniso = 8
+): CarVisual {
+  const root = new THREE.Group();
+  const bodyTilt = new THREE.Group();
+  root.add(bodyTilt);
+
+  const branch = gltf.scene.clone(true);
+  bodyTilt.add(branch);
+
+  const wheels: THREE.Object3D[] = [];
+  const frontWheelPivots: THREE.Object3D[] = [];
+  const brakeMats: THREE.MeshStandardMaterial[] = [];
+
+  branch.traverse((obj) => {
+    if (obj.name === 'wheel_pivot_FL' || obj.name === 'wheel_pivot_FR') {
+      frontWheelPivots.push(obj);
+    }
+    if (obj.name.startsWith('wheel_spin_')) {
+      wheels.push(obj);
+    }
+    if (!(obj as THREE.Mesh).isMesh) return;
+    const mesh = obj as THREE.Mesh;
+    mesh.castShadow = !livery.isGhost;
+    mesh.receiveShadow = !livery.isGhost;
+
+    const origMat = mesh.material as THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
+    if (!origMat) return;
+    const mat = origMat.clone() as THREE.MeshStandardMaterial;
+    const matName = mat.name || '';
+
+    if (livery.isGhost) {
+      mat.transparent = true;
+      mat.opacity = 0.28;
+      mat.color.setHex(0x24f0ff);
+      mat.emissive.setHex(0x24f0ff);
+      mat.emissiveIntensity = 0.55;
+      mat.depthWrite = false;
+    } else {
+      if (mat.map) mat.map.anisotropy = maxAniso;
+      // Preserve crisp OEM look; only tint the main bright body paint when an explicit non-white MP color is passed
+      const isMainPaint = matName === 'Material.003' || matName === 'Material.010';
+      if (isMainPaint && livery.bodyHex && livery.bodyHex !== 0xf1f5f9 && !livery.isPlayer) {
+        mat.color.setHex(livery.bodyHex);
+        mat.roughness = 0.22;
+        mat.metalness = 0.35;
+      }
+      if (matName === 'Material.009') {
+        mat.emissive.setHex(0xff1010);
+        mat.emissiveIntensity = 2.0;
+        brakeMats.push(mat);
+      }
+      if (matName === 'Material.005') {
+        mat.emissive.setHex(0xeaf6ff);
+        mat.emissiveIntensity = 1.6;
+      }
+    }
+    mesh.material = mat;
+  });
+
+  const tailLightMat = new THREE.MeshStandardMaterial({
+    color: 0x3a0202,
+    emissive: 0xff0c0a,
+    emissiveIntensity: 2.4,
+  });
+  const brakeStripMat = new THREE.MeshStandardMaterial({
+    color: 0x3d0402,
+    emissive: 0xff1c0c,
+    emissiveIntensity: 2.0,
+  });
+
+  // Twin blue nitro flames positioned cleanly behind the Countach rear exhaust diffuser
+  const flameGroups: THREE.Group[] = [];
+  const flameMats: THREE.MeshBasicMaterial[] = [];
+  if (!livery.isGhost) {
+    for (const ex of [-0.14, 0.14]) {
+      const f = createBlueNitroFlame();
+      f.group.position.set(ex, 0.44, 2.38);
+      bodyTilt.add(f.group);
+      flameGroups.push(f.group);
+      flameMats.push(...f.mats);
+    }
+  }
+
+  const shadowMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(3.1, 5.75),
+    new THREE.MeshBasicMaterial({
+      map: textures.carShadowMap,
+      transparent: true,
+      opacity: livery.isGhost ? 0.0 : 0.8,
+      depthWrite: false,
+    })
+  );
+  shadowMesh.rotation.x = -Math.PI / 2;
+  shadowMesh.position.set(0, 0.018, 0.0);
+  if (!livery.isGhost) root.add(shadowMesh);
+
+  const tailGlowMat = new THREE.MeshBasicMaterial({
+    map: livery.isGhost ? textures.sunFlareMap : textures.tailGlowMap,
+    color: livery.isGhost ? 0x24f0ff : 0xffffff,
+    transparent: true,
+    opacity: livery.isGhost ? 0.24 : livery.isPlayer ? 0.82 : 0.50,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const tailGlowMesh = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 7.6), tailGlowMat);
+  tailGlowMesh.rotation.x = -Math.PI / 2;
+  tailGlowMesh.position.set(0, 0.032, 4.25);
+  root.add(tailGlowMesh);
+
+  let wheelAngle = 0;
+  const updateEffects = (
+    dt: number,
+    speedMs: number,
+    steer: number,
+    braking: boolean,
+    nitro: boolean,
+    time: number
+  ) => {
+    // Countach faces -Z directly (no 180° flip), so negative X rotation rolls forward along -Z
+    wheelAngle -= (speedMs / 0.358) * dt;
+    for (const w of wheels) w.rotation.x = wheelAngle;
+    for (const h of frontWheelPivots) h.rotation.y = -steer * 0.32;
+
+    const brakeInt = braking ? 5.6 : 1.9;
+    for (const bm of brakeMats) bm.emissiveIntensity = brakeInt;
+    tailGlowMat.opacity = livery.isGhost ? 0.24 : braking ? 1.0 : livery.isPlayer ? 0.72 : 0.45;
+    tailGlowMesh.scale.set(braking ? 1.24 : 1.0, braking ? 1.25 : 1.0, 1);
+
+    if (flameGroups.length > 0) {
+      for (let i = 0; i < flameGroups.length; i++) {
+        const fg = flameGroups[i];
+        fg.visible = nitro;
+        if (!nitro) continue;
+        const flicker = 0.84 + 0.40 * Math.sin(time * 64 + i * 2.1);
+        const wide = 0.90 + 0.16 * Math.cos(time * 42 + i);
+        fg.scale.set(wide, wide, flicker * (0.95 + speedMs * 0.008));
+      }
+    }
+  };
+
+  return {
+    root,
+    bodyTilt,
+    wheels,
+    frontWheelPivots,
+    steeringWheel: null,
+    rearWing: null,
+    wingBaseRotX: 0,
+    tailLightMat,
+    brakeStripMat,
+    flameGroups,
+    flameMats,
+    tailGlowMesh,
+    tailGlowMat,
+    lod1Root: null,
+    lod2Root: null,
+    activeLod: 'lod0',
+    setLod: () => undefined,
+    mixer: null,
     updateEffects,
   };
 }

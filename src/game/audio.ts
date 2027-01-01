@@ -36,6 +36,7 @@ export interface RemoteCarAudioSlot {
   speedMs: number;
   drifting: boolean;
   braking: boolean;
+  audioProfileId?: string;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -62,6 +63,13 @@ export class SoundEngine {
   private exhaustOsc: OscillatorNode | null = null;
   private exhaustFilter: BiquadFilterNode | null = null;
   private exhaustGain: GainNode | null = null;
+
+  // Optional V12 upper-order scream & 48V hybrid supercapacitor e-motor (only active when profile requests them)
+  private v12HarmOsc: OscillatorNode | null = null;
+  private v12HarmFilter: BiquadFilterNode | null = null;
+  private v12HarmGain: GainNode | null = null;
+  private hybridOsc: OscillatorNode | null = null;
+  private hybridGain: GainNode | null = null;
 
   // Optional RPM-crossfaded sample mode
   private sampleModeActive = false;
@@ -248,6 +256,30 @@ export class SoundEngine {
     this.exhaustFilter.connect(this.exhaustGain);
     this.exhaustGain.connect(this.engMasterGain);
     this.exhaustOsc.start();
+
+    // 4. Optional V12 upper-order harmonic scream (silenced unless profile sets v12ScreamBlend > 0)
+    this.v12HarmOsc = this.ctx.createOscillator();
+    this.v12HarmOsc.type = 'sawtooth';
+    this.v12HarmFilter = this.ctx.createBiquadFilter();
+    this.v12HarmFilter.type = 'bandpass';
+    this.v12HarmFilter.frequency.value = 1200;
+    this.v12HarmFilter.Q.value = 2.4;
+    this.v12HarmGain = this.ctx.createGain();
+    this.v12HarmGain.gain.value = 0;
+    this.v12HarmOsc.connect(this.v12HarmFilter);
+    this.v12HarmFilter.connect(this.v12HarmGain);
+    this.v12HarmGain.connect(this.engMasterGain);
+    this.v12HarmOsc.start();
+
+    // 5. Optional 48V supercapacitor hybrid e-motor hum (silenced unless profile sets hybridMotorVol > 0)
+    this.hybridOsc = this.ctx.createOscillator();
+    this.hybridOsc.type = 'sine';
+    this.hybridOsc.frequency.value = 420;
+    this.hybridGain = this.ctx.createGain();
+    this.hybridGain.gain.value = 0;
+    this.hybridOsc.connect(this.hybridGain);
+    this.hybridGain.connect(comp);
+    this.hybridOsc.start();
 
     // Turbo spool whistle
     this.turboOsc = this.ctx.createOscillator();
@@ -441,9 +473,10 @@ export class SoundEngine {
       const dNorm = clamp(1 - s.distance * invRange, 0, 1);
       const falloff = dNorm * dNorm * (1 / (1 + (s.distance / 22) * (s.distance / 22)));
       const spdNorm = clamp(s.speedMs / 90, 0, 1);
-      const freq = 58 + spdNorm * 165 + (i % 2) * 8;
+      const isV12 = s.audioProfileId === 'countach_lpi800_4';
+      const freq = isV12 ? 72 + spdNorm * 225 + (i % 2) * 9 : 58 + spdNorm * 165 + (i % 2) * 8;
       v.osc.frequency.setTargetAtTime(freq, now, 0.05);
-      v.filter.frequency.setTargetAtTime(240 + spdNorm * 880, now, 0.06);
+      v.filter.frequency.setTargetAtTime(isV12 ? 320 + spdNorm * 1350 : 240 + spdNorm * 880, now, 0.06);
       // Quieter than player car so player engine always dominates
       v.engGain.gain.setTargetAtTime(falloff * (0.04 + spdNorm * 0.08), now, 0.05);
 
@@ -518,6 +551,8 @@ export class SoundEngine {
 
     if (!frame.active) {
       this.engMasterGain.gain.setTargetAtTime(0, now, 0.08);
+      this.v12HarmGain?.gain.setTargetAtTime(0, now, 0.06);
+      this.hybridGain?.gain.setTargetAtTime(0, now, 0.06);
       this.turboGain?.gain.setTargetAtTime(0, now, 0.06);
       this.whineGain?.gain.setTargetAtTime(0, now, 0.06);
       this.frontSquealGain?.gain.setTargetAtTime(0, now, 0.05);
@@ -555,6 +590,7 @@ export class SoundEngine {
       this.intakeGain?.gain.setTargetAtTime(0, now, 0.04);
       this.blockGain?.gain.setTargetAtTime(0, now, 0.04);
       this.exhaustGain?.gain.setTargetAtTime(0, now, 0.04);
+      this.v12HarmGain?.gain.setTargetAtTime(0, now, 0.04);
 
       const sIdle = this.sampleNodes.idle;
       const sMid = this.sampleNodes.mid;
@@ -595,9 +631,25 @@ export class SoundEngine {
         this.exhaustFilter.frequency.setTargetAtTime(280 + rpmNorm * 1350 + (frame.nitroActive ? 450 : 0), now, 0.04);
         this.exhaustGain.gain.setTargetAtTime(exhaustCurve * 0.52, now, 0.04);
       }
+      // V12 upper-order scream (only active when profile enables v12ScreamBlend)
+      const screamBlend = prof.v12ScreamBlend ?? 0;
+      if (this.v12HarmOsc && this.v12HarmFilter && this.v12HarmGain) {
+        const screamLevel = screamBlend * clamp((rpmNorm - 0.32) / 0.65, 0, 1) * (0.45 + load * 0.55) * 0.32;
+        this.v12HarmOsc.frequency.setTargetAtTime(firingHz * 0.75, now, 0.02);
+        this.v12HarmFilter.frequency.setTargetAtTime(860 + rpmNorm * 1950 + load * 320, now, 0.035);
+        this.v12HarmGain.gain.setTargetAtTime(screamLevel, now, 0.035);
+      }
     }
 
-    // Turbo spool whistle (audible, quieter than intake)
+    // 48V supercapacitor hybrid electric motor hum (torque-fill whine at low speed/shifts)
+    const hybridVol = prof.hybridMotorVol ?? 0;
+    if (this.hybridOsc && this.hybridGain) {
+      const hybridPresence = clamp(frame.throttle * (1 - speedNorm * 0.55) + (inShiftDip ? 0.6 : 0), 0, 1);
+      this.hybridOsc.frequency.setTargetAtTime(340 + speedNorm * 1120 + rpmNorm * 380, now, 0.045);
+      this.hybridGain.gain.setTargetAtTime(hybridVol * 0.08 * hybridPresence, now, 0.05);
+    }
+
+    // Turbo spool whistle (audible, quieter than intake; 0 on NA Countach)
     const boostNorm = clamp(frame.boostBar / 1.35, 0, 1);
     if (this.turboOsc && this.turboGain) {
       this.turboOsc.frequency.setTargetAtTime(1600 + boostNorm * 2900, now, 0.05);
@@ -659,26 +711,27 @@ export class SoundEngine {
     }
   }
 
-  /** Gear shift dip + subtle throttle-lift exhaust pop. */
+  /** Gear shift dip + subtle throttle-lift exhaust pop (uses profile.shiftCutMs for ISR speed). */
   public playShift(): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const now = this.ctx.currentTime;
-    this.shiftDipUntil = now + 0.085;
+    const cutSec = (this.profile.shiftCutMs ?? 85) * 0.001;
+    this.shiftDipUntil = now + cutSec;
 
     const osc = this.ctx.createOscillator();
     const g = this.ctx.createGain();
     osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(110, now);
-    osc.frequency.exponentialRampToValueAtTime(42, now + 0.075);
+    osc.frequency.setValueAtTime(this.profile.v12ScreamBlend ? 155 : 110, now);
+    osc.frequency.exponentialRampToValueAtTime(42, now + Math.max(0.04, cutSec * 0.9));
     g.gain.setValueAtTime(0.14, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+    g.gain.exponentialRampToValueAtTime(0.001, now + Math.max(0.045, cutSec));
     osc.connect(g);
     g.connect(this.masterGain);
     osc.start(now);
-    osc.stop(now + 0.095);
+    osc.stop(now + Math.max(0.055, cutSec + 0.01));
   }
 
-  /** Turbo blow-off valve flutter on throttle release. */
+  /** Turbo blow-off valve flutter on throttle release (silent when turboVol === 0). */
   public playBlowOff(boostBar = 1.0): void {
     if (!this.ctx || !this.masterGain || this.muted || !this.noiseBuffer) return;
     const now = this.ctx.currentTime;
@@ -705,24 +758,134 @@ export class SoundEngine {
     }
   }
 
-  /** Deceleration exhaust crackle / backfire pop. */
+  /** Deceleration exhaust crackle / backfire pop (lighter titanium crackle when crackleToneHz is set). */
   public playBackfire(): void {
     if (!this.ctx || !this.masterGain || this.muted || !this.noiseBuffer) return;
     const now = this.ctx.currentTime;
+    const baseHz = this.profile.crackleToneHz ?? 280;
+    const isLightCrackle = baseHz > 450;
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     const f = this.ctx.createBiquadFilter();
     f.type = 'bandpass';
-    f.frequency.value = 280 + Math.random() * 240;
-    f.Q.value = 1.8;
+    f.frequency.value = baseHz + Math.random() * 240;
+    f.Q.value = isLightCrackle ? 3.2 : 1.8;
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(0.16 + Math.random() * 0.12, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+    g.gain.setValueAtTime(isLightCrackle ? 0.11 + Math.random() * 0.08 : 0.16 + Math.random() * 0.12, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + (isLightCrackle ? 0.048 : 0.065));
     src.connect(f);
     f.connect(g);
     g.connect(this.masterGain);
     src.start(now);
     src.stop(now + 0.075);
+  }
+
+  /**
+   * Short Garage rev test blip synthesized directly from the selected car's config profile.
+   * No samples required — showcases idle rumble, sweep to near redline, quick lift, and crackle.
+   */
+  public playRevTest(prof: EngineAudioProfile): void {
+    this.unlock();
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const isV12 = (prof.v12ScreamBlend ?? 0) > 0;
+    const fIdle = Math.max(35, ((prof.idleRpm * prof.cylinders) / 120) * prof.firingPitch * 0.5);
+    const fPeak = ((prof.redlineRpm * 0.95 * prof.cylinders) / 120) * prof.firingPitch * 0.5;
+    const fMid = fIdle + (fPeak - fIdle) * 0.55;
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.001, now);
+    env.gain.linearRampToValueAtTime(0.28, now + 0.08);
+    env.gain.setValueAtTime(0.26, now + 0.28);
+    env.gain.linearRampToValueAtTime(0.42, now + 1.02);
+    env.gain.exponentialRampToValueAtTime(0.14, now + 1.38);
+    env.gain.exponentialRampToValueAtTime(0.001, now + 2.15);
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.Q.value = isV12 ? 2.8 : 2.0;
+    lp.frequency.setValueAtTime(420, now);
+    lp.frequency.exponentialRampToValueAtTime(isV12 ? 3200 : 1900, now + 1.02);
+    lp.frequency.exponentialRampToValueAtTime(480, now + 2.05);
+
+    const saw = ctx.createOscillator();
+    saw.type = 'sawtooth';
+    saw.frequency.setValueAtTime(fIdle, now);
+    saw.frequency.exponentialRampToValueAtTime(fMid, now + 0.32);
+    saw.frequency.exponentialRampToValueAtTime(fIdle * 1.35, now + 0.44);
+    saw.frequency.exponentialRampToValueAtTime(fPeak, now + 1.02);
+    saw.frequency.exponentialRampToValueAtTime(fIdle * 1.05, now + 2.08);
+
+    const sub = ctx.createOscillator();
+    sub.type = 'triangle';
+    sub.frequency.setValueAtTime(fIdle * 0.5, now);
+    sub.frequency.exponentialRampToValueAtTime(fMid * 0.5, now + 0.32);
+    sub.frequency.exponentialRampToValueAtTime(fIdle * 0.675, now + 0.44);
+    sub.frequency.exponentialRampToValueAtTime(fPeak * 0.5, now + 1.02);
+    sub.frequency.exponentialRampToValueAtTime(fIdle * 0.525, now + 2.08);
+
+    const subG = ctx.createGain();
+    subG.gain.value = 0.65;
+
+    saw.connect(lp);
+    sub.connect(subG);
+    subG.connect(lp);
+    lp.connect(env);
+    env.connect(this.masterGain);
+
+    saw.start(now);
+    sub.start(now);
+    saw.stop(now + 2.2);
+    sub.stop(now + 2.2);
+
+    // Optional upper V12 harmonic scream layer for Countach
+    if (isV12) {
+      const harm = ctx.createOscillator();
+      harm.type = 'sawtooth';
+      harm.frequency.setValueAtTime(fIdle * 1.5, now);
+      harm.frequency.exponentialRampToValueAtTime(fMid * 1.5, now + 0.32);
+      harm.frequency.exponentialRampToValueAtTime(fIdle * 2.0, now + 0.44);
+      harm.frequency.exponentialRampToValueAtTime(fPeak * 1.5, now + 1.02);
+      harm.frequency.exponentialRampToValueAtTime(fIdle * 1.55, now + 2.08);
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1100, now);
+      bp.frequency.exponentialRampToValueAtTime(2800, now + 1.02);
+      bp.Q.value = 2.6;
+      const hg = ctx.createGain();
+      hg.gain.setValueAtTime(0.01, now);
+      hg.gain.linearRampToValueAtTime(0.28, now + 1.0);
+      hg.gain.exponentialRampToValueAtTime(0.001, now + 1.9);
+      harm.connect(bp);
+      bp.connect(hg);
+      hg.connect(this.masterGain);
+      harm.start(now);
+      harm.stop(now + 2.0);
+    }
+
+    // Light exhaust crackle pops on lift-off (zero turbo blow-off on NA Countach)
+    if (this.noiseBuffer && prof.backfireLevel > 0.1) {
+      const popBase = prof.crackleToneHz ?? 300;
+      const pops = isV12 ? [1.14, 1.24, 1.38] : [1.12, 1.26];
+      for (const dtPop of pops) {
+        const t0 = now + dtPop;
+        const src = ctx.createBufferSource();
+        src.buffer = this.noiseBuffer;
+        const pf = ctx.createBiquadFilter();
+        pf.type = 'bandpass';
+        pf.frequency.value = popBase + Math.random() * 260;
+        pf.Q.value = isV12 ? 3.4 : 1.9;
+        const pg = ctx.createGain();
+        pg.gain.setValueAtTime(0.11 * prof.backfireLevel, t0);
+        pg.gain.exponentialRampToValueAtTime(0.001, t0 + 0.055);
+        src.connect(pf);
+        pf.connect(pg);
+        pg.connect(this.masterGain);
+        src.start(t0);
+        src.stop(t0 + 0.065);
+      }
+    }
   }
 
   /** Impact thud scaled by speed with slight pitch variation per hit. */

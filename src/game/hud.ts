@@ -379,6 +379,7 @@ export class GameHud {
           <div class="menu-footnote">
             <span>120 Hz Pacejka Tyres &middot; Tilt / Slider / Touch &middot; Drift-Hold Auto Gear</span>
             <span>"Orange Track Special" by <a href="https://vinish.dev/free-3d-models/" target="_blank" rel="noopener noreferrer">vinish.dev</a>, CC BY 4.0</span>
+            <span>"<a href="https://sketchfab.com/3d-models/2021-lamborghini-countach-lpi-800-4-d76b94884432422b966d1a7f8815afb5" target="_blank" rel="noopener noreferrer">2021 Lamborghini Countach LPI 800-4</a>" by Lexyc16, <a href="https://creativecommons.org/licenses/by-nc/4.0/" target="_blank" rel="noopener noreferrer">CC BY-NC 4.0</a> (modified)</span>
           </div>
         </div>
       </section>

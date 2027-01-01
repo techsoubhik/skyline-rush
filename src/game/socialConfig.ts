@@ -202,6 +202,8 @@ export interface GarageCarDef {
   subtitle: string;
   /** Asset path relative to `public/` (matches existing loader). */
   modelPath: string;
+  /** Audio profile ID from `CAR_AUDIO_PROFILES` in `config.ts`. */
+  audioProfileId: string;
   /** Default paint hex used in the garage & as fallback livery. */
   defaultBodyHex: number;
   defaultBodyCss: string;
@@ -229,6 +231,7 @@ export const GARAGE_CARS: readonly GarageCarDef[] = [
     name: 'Orange Track Special',
     subtitle: 'GT Track Coupe · RWD/AWD Tunable',
     modelPath: 'models/orange-track-special.glb',
+    audioProfileId: 'orange_track_special',
     defaultBodyHex: 0xde4b24,
     defaultBodyCss: '#de4b24',
     accentHex: 0x24f0ff,
@@ -240,6 +243,24 @@ export const GARAGE_CARS: readonly GarageCarDef[] = [
     },
     price: 0,
     unlockRule: 'Starter car — Unlocked',
+  },
+  {
+    id: 'countach-lpi-800-4',
+    name: 'Lamborghini Countach LPI 800-4',
+    subtitle: '6.5L NA V12 + 48V Hybrid · 7-Spd ISR',
+    modelPath: 'models/countach.glb',
+    audioProfileId: 'countach_lpi800_4',
+    defaultBodyHex: 0xf1f5f9,
+    defaultBodyCss: '#f1f5f9',
+    accentHex: 0xff4252,
+    stats: {
+      speed: 96,
+      accel: 94,
+      handling: 91,
+      drift: 89,
+    },
+    price: 0,
+    unlockRule: 'Unlocked — L539 V12 Hybrid',
   },
 ];
 

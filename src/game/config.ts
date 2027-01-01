@@ -55,6 +55,14 @@ export interface EngineAudioProfile {
   gearWhineVol: number;
   /** Deceleration exhaust burble/backfire probability. */
   backfireLevel: number;
+  /** Optional 48V mild-hybrid electric motor hum volume (0 or omitted = ICE only). */
+  hybridMotorVol?: number;
+  /** Optional upper-order V12 harmonic scream blend (0 or omitted = unchanged default sound). */
+  v12ScreamBlend?: number;
+  /** Optional gear-shift torque-cut duration in ms (defaults to 85 ms). */
+  shiftCutMs?: number;
+  /** Optional lift-off crackle bandpass center Hz (defaults to ~400 Hz). */
+  crackleToneHz?: number;
   /**
    * Optional loop sample URLs for idle/mid/high RPM crossfade mode.
    * Supplying these switches the audio engine seamlessly from synth to granular sample crossfade.
@@ -411,6 +419,31 @@ export const CAR_AUDIO_PROFILES: Record<string, EngineAudioProfile> = {
     //   midBaseRpm: 4200,
     //   highBaseRpm: 7800,
     // },
+  },
+  /**
+   * 2021 Lamborghini Countach LPI 800-4 (L539 6.5L NA 60° V12 + 48V supercapacitor hybrid):
+   * - Firing order: 1-12-4-9-2-11-6-7-3-10-5-8 (even 60° crank intervals -> smooth harmonic howl)
+   * - Peak power 780 CV @ 8,500 rpm, max engine speed 8,700 rpm, warm idle ~900 rpm
+   * - Naturally aspirated: turboVol MUST stay 0 (no turbo whistle, no blow-off valve)
+   * - 7-speed ISR shifts: quick ~55 ms torque cut + light titanium crackle on lift-off
+   */
+  countach_lpi800_4: {
+    id: 'countach_lpi800_4',
+    name: 'Countach LPI 800-4 6.5L V12 Hybrid',
+    idleRpm: 900,
+    redlineRpm: 8700,
+    cylinders: 12,
+    firingPitch: 1.06,
+    intakeVol: 0.56,
+    blockVol: 0.62,
+    exhaustVol: 0.78,
+    turboVol: 0,
+    gearWhineVol: 0.10,
+    backfireLevel: 0.42,
+    hybridMotorVol: 0.14,
+    v12ScreamBlend: 0.85,
+    shiftCutMs: 55,
+    crackleToneHz: 680,
   },
 };
 

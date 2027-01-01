@@ -8,8 +8,9 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { SoundEngine, type EngineAudioFrame, type RemoteCarAudioSlot } from './audio';
 import { CameraController } from './camera';
-import { buildCarFromGltf, buildPlaceholderCar, loadCarAsset, type CarLivery, type CarVisual } from './car';
+import { buildCarFromGltf, buildCountachFromGltf, buildPlaceholderCar, loadCarAsset, loadCarAssetByPath, type CarLivery, type CarVisual } from './car';
 import {
+  CAR_AUDIO_PROFILES,
   createPresetConfig,
   SURFACES,
   type DriveType,
@@ -216,6 +217,8 @@ export class GameEngine {
 
   // Multiplayer runtime state (leaves single-player physics completely untouched)
   private carGltf: GLTF | null = null;
+  private countachGltf: GLTF | null = null;
+  private playerLoadedCarId = '';
   private maxAniso = 8;
   private isMultiplayer = false;
   private mpRoomSnap: RoomSnapshot | null = null;
@@ -225,7 +228,7 @@ export class GameEngine {
   private mpCountdownActive = false;
   private mpProgressSendTimer = 0;
   private mpStandingsTimer = 0;
-  private mpRemoteVisuals = new Map<string, { visual: CarVisual; tagEl: HTMLElement; colorHex: number; carId: string }>();
+  private mpRemoteVisuals = new Map<string, { visual: CarVisual; tagEl: HTMLElement; colorHex: number; carId: string; realModel: boolean }>();
   private profileService = new ProfileService();
   private profileUI!: ProfileUI;
   private garageUI!: GarageUI;
@@ -594,16 +597,20 @@ export class GameEngine {
 
     this.garageUI = new GarageUI(uiRoot, {
       onSelectCar: (carId) => {
-        this.selectedCarId = getCarById(carId).id;
+        this.applyPlayerCarSelection(carId);
         void this.profileService.setSelectedCar(this.selectedCarId);
         if (this.mpRoomSnap) {
           void this.network.updateLocalPlayerMeta({ carId: this.selectedCarId });
         }
       },
       onConfirmRace: (carId) => {
-        this.selectedCarId = getCarById(carId).id;
+        this.applyPlayerCarSelection(carId);
         void this.profileService.setSelectedCar(this.selectedCarId);
         this.startCountdown();
+      },
+      onRevTest: (audioProfileId) => {
+        const prof = CAR_AUDIO_PROFILES[audioProfileId] ?? CAR_AUDIO_PROFILES.orange_track_special;
+        this.audio.playRevTest(prof);
       },
       onClose: (context) => {
         if (context === 'lobby') {
@@ -637,12 +644,14 @@ export class GameEngine {
       .then((gltf) => {
         this.carGltf = gltf;
         for (const r of this.racers) {
+          if (r.isPlayer && this.selectedCarId === 'countach-lpi-800-4' && this.countachGltf) continue;
           const wasVisible = r.visual.root.visible;
           this.scene.remove(r.visual.root);
           r.visual = buildCarFromGltf(gltf, r.livery, this.textures, this.maxAniso);
           r.visual.root.visible = wasVisible;
           this.scene.add(r.visual.root);
           this.placeRacerMesh(r);
+          if (r.isPlayer) this.playerLoadedCarId = 'orange-track-special';
         }
         // Best-lap cyan translucent Ghost car (LOD2)
         this.ghostVisual = buildCarFromGltf(
@@ -656,6 +665,21 @@ export class GameEngine {
       })
       .catch((err) => {
         console.warn('Failed to load Orange Track Special GLB:', err);
+      });
+
+    // Preload Countach LPI 800-4 GLB quietly in background for instant garage/multiplayer swaps
+    loadCarAssetByPath('models/countach.glb')
+      .then((gltf) => {
+        this.countachGltf = gltf;
+        if (this.selectedCarId === 'countach-lpi-800-4') {
+          this.applyPlayerCarSelection(this.selectedCarId);
+        }
+        if (this.mpRoomSnap) {
+          this.syncRemoteVisuals(this.mpRoomSnap);
+        }
+      })
+      .catch((err) => {
+        console.warn('Failed to load Countach LPI 800-4 GLB:', err);
       });
 
     window.addEventListener('resize', () => this.resize());
@@ -1244,8 +1268,44 @@ export class GameEngine {
     }
   }
 
+  private applyPlayerCarSelection(carId: string): void {
+    const def = getCarById(carId);
+    this.selectedCarId = def.id;
+    const prof = CAR_AUDIO_PROFILES[def.audioProfileId] ?? CAR_AUDIO_PROFILES.orange_track_special;
+    this.audio.setProfile(prof);
+
+    if (!this.player) return;
+    if (def.id === 'countach-lpi-800-4') {
+      if (!this.countachGltf) {
+        loadCarAssetByPath(def.modelPath)
+          .then((gltf) => {
+            this.countachGltf = gltf;
+            if (this.selectedCarId === def.id) this.applyPlayerCarSelection(def.id);
+          })
+          .catch((err) => console.warn('Countach load failed:', err));
+        return;
+      }
+      if (this.playerLoadedCarId === def.id) return;
+      const wasVisible = this.player.visual.root.visible;
+      this.scene.remove(this.player.visual.root);
+      this.player.visual = buildCountachFromGltf(this.countachGltf, { ...this.player.livery, isPlayer: true }, this.textures, this.maxAniso);
+      this.player.visual.root.visible = wasVisible;
+      this.scene.add(this.player.visual.root);
+      this.playerLoadedCarId = def.id;
+      this.placeRacerMesh(this.player);
+    } else if (this.carGltf && this.playerLoadedCarId !== def.id) {
+      const wasVisible = this.player.visual.root.visible;
+      this.scene.remove(this.player.visual.root);
+      this.player.visual = buildCarFromGltf(this.carGltf, this.player.livery, this.textures, this.maxAniso);
+      this.player.visual.root.visible = wasVisible;
+      this.scene.add(this.player.visual.root);
+      this.playerLoadedCarId = def.id;
+      this.placeRacerMesh(this.player);
+    }
+  }
+
   private applyLoadedProfile(profile: UserProfile): void {
-    this.selectedCarId = getCarById(profile.selectedCarId).id;
+    this.applyPlayerCarSelection(profile.selectedCarId);
     this.hud.setMenuProfile(profile.name, profile.avatarId);
     this.lobby.setDefaultPlayerName(profile.name);
     if (profile.stats.bestLapSec > 10 && (this.bestTime === null || profile.stats.bestLapSec < this.bestTime)) {
@@ -1385,17 +1445,21 @@ export class GameEngine {
       if (p.uid === snap.localUid) continue;
       alive.add(p.uid);
       const carDef = getCarById(p.carId);
+      const wantsCountach = carDef.id === 'countach-lpi-800-4';
+      const hasRealAsset = wantsCountach ? Boolean(this.countachGltf) : Boolean(this.carGltf);
       const existing = this.mpRemoteVisuals.get(p.uid);
-      if (existing && existing.carId !== carDef.id) {
+      if (existing && (existing.carId !== carDef.id || (!existing.realModel && hasRealAsset))) {
         this.scene.remove(existing.visual.root);
         existing.tagEl.remove();
         this.mpRemoteVisuals.delete(p.uid);
       }
       if (!this.mpRemoteVisuals.has(p.uid)) {
         const livery: CarLivery = { bodyHex: p.colorHex || carDef.defaultBodyHex, accentHex: p.colorHex || carDef.accentHex, lod: 'lod1' };
-        const visual = this.carGltf
-          ? buildCarFromGltf(this.carGltf, livery, this.textures, this.maxAniso)
-          : buildPlaceholderCar(livery, this.textures);
+        const visual = wantsCountach && this.countachGltf
+          ? buildCountachFromGltf(this.countachGltf, livery, this.textures, this.maxAniso)
+          : !wantsCountach && this.carGltf
+            ? buildCarFromGltf(this.carGltf, livery, this.textures, this.maxAniso)
+            : buildPlaceholderCar(livery, this.textures);
         this.scene.add(visual.root);
 
         const tagEl = document.createElement('div');
@@ -1406,7 +1470,7 @@ export class GameEngine {
         tagEl.style.borderBottomWidth = '2px';
         this.hud.mpNameTagsLayer.appendChild(tagEl);
 
-        this.mpRemoteVisuals.set(p.uid, { visual, tagEl, colorHex: p.colorHex, carId: carDef.id });
+        this.mpRemoteVisuals.set(p.uid, { visual, tagEl, colorHex: p.colorHex, carId: carDef.id, realModel: hasRealAsset });
       }
     }
 
@@ -1476,7 +1540,8 @@ export class GameEngine {
         entry.tagEl.style.display = 'block';
         entry.tagEl.style.transform = `translate(-50%, -100%) translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
         entry.tagEl.classList.toggle('is-dc', rs.disconnected);
-        entry.tagEl.textContent = rs.disconnected ? `${p.name} (DC)` : p.name;
+        const tagSpan = entry.tagEl.querySelector('span');
+        if (tagSpan) tagSpan.textContent = rs.disconnected ? `${p.name} (DC)` : p.name;
       } else {
         entry.tagEl.style.display = 'none';
       }
@@ -1488,6 +1553,7 @@ export class GameEngine {
         a.speedMs = rs.speedMs;
         a.drifting = rs.drifting;
         a.braking = rs.braking;
+        a.audioProfileId = getCarById(p.carId).audioProfileId;
       }
     }
 
